@@ -1,11 +1,11 @@
 """YT-Arsiv exe derlemesi:  python derle.py [--ffmpeg C:\\yol\\ffmpeg.exe] [--onedir]
 
-Gereken: Python 3.14 + `pip install pyinstaller yt-dlp`.
+Gereken: Python 3.14 + `pip install -U pyinstaller yt-dlp yt-dlp-ejs`.
 Cikti : build/YT-Arsiv/ (calisan klasor) ve build/YT-Arsiv-win64.zip (yayin dosyasi).
 
 Varsayilan TEK DOSYA exe'dir (YT-Arsiv.exe, her seyi icinde tasir).  --onedir klasor modudur:
 daha hizli acilir ama ~900 dosya cikar.
-Cekirdek (ytarsiv_core_cached.pyc) ve araclar/ exe'nin YANINA konur: veritabani (videos.db), config.json, downloads/ ve cookies.txt
+araclar/ exe'nin YANINA konur: veritabani (videos.db), config.json, downloads/ ve cookies.txt
 de orada olusur; bu yuzden klasor yazilabilir bir yere (Program Files disinda) acilmalidir.
 """
 import os
@@ -22,7 +22,6 @@ ZIP = BUILD / "YT-Arsiv-win64.zip"
 
 # exe'nin yanina kopyalanacak dosyalar (kaynak, hedef goreli yol)
 YANINA = [
-    ("ytarsiv_core_cached.pyc", "ytarsiv_core_cached.pyc"),
     ("araclar/fpcalc.exe", "araclar/fpcalc.exe"),
     ("araclar/KAYNAK.txt", "araclar/KAYNAK.txt"),
     ("README.md", "README.md"),

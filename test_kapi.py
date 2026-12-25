@@ -4,6 +4,7 @@ Calistir:  py -3.14 -m unittest test_kapi -v
 Gercek DB/indirme klasorune DOKUNMAZ: kodu gecici klasore kopyalar, ag/indirme sahtedir.
 """
 import importlib
+import importlib.machinery
 import re
 import shutil
 import sqlite3
@@ -13,6 +14,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def _ag_yok(adres, en_cok):
+    raise OSError("test: ag yok")                       # yt-dlp guncelleme kapisi testlerde internete cikmaz
 
 
 class StatikKapi(unittest.TestCase):
@@ -26,12 +31,13 @@ class StatikKapi(unittest.TestCase):
 class Akis(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ytarsiv_test_"))
-        for f in ("ytarsiv_core.py", "ytarsiv_core_cached.pyc"):
+        for f in ("ytarsiv_core.py", "ytarsiv_cekirdek.py"):
             shutil.copy2(HERE / f, self.tmp / f)
         for n in [m for m in sys.modules if m.startswith(("ytarsiv_core", "_ytarsiv_core"))]:
             del sys.modules[n]
         sys.path.insert(0, str(self.tmp))
         self.core = importlib.import_module("ytarsiv_core")
+        self.core._ag_oku = _ag_yok
         self.core._video_durumu = lambda vid: ("belirsiz", "test: ag yok")      # testler asla aga cikmaz
         c = self.core._cached
         c.DOWNLOADS = self.tmp / "downloads"
@@ -140,12 +146,13 @@ class Kapilar(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ytarsiv_kapi_"))
-        for f in ("ytarsiv_core.py", "ytarsiv_core_cached.pyc"):
+        for f in ("ytarsiv_core.py", "ytarsiv_cekirdek.py"):
             shutil.copy2(HERE / f, self.tmp / f)
         for n in [m for m in sys.modules if m.startswith(("ytarsiv_core", "_ytarsiv_core"))]:
             del sys.modules[n]
         sys.path.insert(0, str(self.tmp))
         self.core = importlib.import_module("ytarsiv_core")
+        self.core._ag_oku = _ag_yok
         self.core._video_durumu = lambda vid: ("belirsiz", "test: ag yok")      # testler asla aga cikmaz
         c = self.core._cached
         c.DOWNLOADS = self.tmp / "downloads"
@@ -1247,7 +1254,7 @@ class Kapilar(unittest.TestCase):
         (D / "Klix" / "003 - Yarim [PPPPPPPPPP1].f137.mp4").write_bytes(b"1234")              # yarim indirme parcasi: KALIR
         (D / "Klix" / "004 - Yarim [PPPPPPPPPP2].mp4.part").write_bytes(b"1234")              # .part: KALIR
         (D / "Music").mkdir()
-        os.link(D / bagli, D / "Music" / "001 - Bagli [AAAAAAAAAA1].mp4")                      # bagli dosyanin fazladan adi: TASINIR
+        os.link(D / bagli, D / "Music" / "001 - Bagli [AAAAAAAAAA1].mp4")                      # bagli dosyanin fazladan adi (yer tutmaz): KALIR
         (D / "Music" / "050 - Kayitsiz [KKKKKKKKKK1].mp4").write_bytes(b"k" * 2000)           # DB'de hic yok: TASINIR
         (D / "Music" / "050 - Kayitsiz [KKKKKKKKKK1].webp").write_text("x")                   # onun yan dosyasi: TASINIR
         self.satir("BBBBBBBBBB1", "Klix", file_path=None)                                       # dosyasi olmayan kayit
@@ -1258,19 +1265,20 @@ class Kapilar(unittest.TestCase):
         D = self._bil_kur()
         plan = self.core.bilinmeyenleri_tasi(self.conn, log=lambda m: None, kuru=True)
         self.assertEqual(sorted(p.name for p, _t in plan["dosyalar"]),
-                         sorted(["009 - Yetim [ZZZZZZZZZZ9].webp", "001 - Bagli [AAAAAAAAAA1].mp4",
+                         sorted(["009 - Yetim [ZZZZZZZZZZ9].webp",
                                  "050 - Kayitsiz [KKKKKKKKKK1].mp4", "050 - Kayitsiz [KKKKKKKKKK1].webp"]))
         self.assertFalse((D / "_Bilinmeyen").exists(), "kuru calistirma hicbir sey tasimaz")
         o = self.core.bilinmeyenleri_tasi(self.conn, log=lambda m: None)
-        self.assertEqual((o["tasinan_video"], o["tasinan_yan"], o["atlanan_baglanabilir"], o["atlanan_gecici"]), (2, 2, 1, 2))
+        self.assertEqual((o["tasinan_video"], o["tasinan_yan"], o["atlanan_baglanabilir"], o["atlanan_gecici"]), (1, 2, 1, 2))
+        self.assertEqual(o["atlanan_ek_ad"], 1)
         self.assertEqual(sorted(x.name for x in (D / "_Bilinmeyen").iterdir()),
-                         sorted(["009 - Yetim [ZZZZZZZZZZ9].webp", "001 - Bagli [AAAAAAAAAA1].mp4",
+                         sorted(["009 - Yetim [ZZZZZZZZZZ9].webp",
                                  "050 - Kayitsiz [KKKKKKKKKK1].mp4", "050 - Kayitsiz [KKKKKKKKKK1].webp"]))
         for kalan in ("Klix/001 - Bagli [AAAAAAAAAA1].mp4", "Klix/001 - Bagli [AAAAAAAAAA1].info.json",
                       "Klix/003 - Yarim [PPPPPPPPPP1].f137.mp4", "Klix/004 - Yarim [PPPPPPPPPP2].mp4.part",
-                      "Music/060 - Baglanabilir [BBBBBBBBBB1].mp4"):
+                      "Music/001 - Bagli [AAAAAAAAAA1].mp4", "Music/060 - Baglanabilir [BBBBBBBBBB1].mp4"):
             self.assertTrue((D / kalan).exists(), kalan)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events WHERE event_type='moved_to_bilinmeyen'").fetchone()[0], 2)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events WHERE event_type='moved_to_bilinmeyen'").fetchone()[0], 1)
         # ikinci calistirma: yapacak is yok
         o2 = self.core.bilinmeyenleri_tasi(self.conn, log=lambda m: None)
         self.assertEqual((o2["tasinan_video"], o2["tasinan_yan"]), (0, 0))
@@ -1318,7 +1326,7 @@ class Kapilar(unittest.TestCase):
     def test_tum_klasorleri_tara_bilinmeyeni_tasir(self):
         D = self._bil_kur()
         s = self.core.tum_klasorleri_tara(self.conn, log=lambda m: None)
-        self.assertEqual(s["bilinmeyen"]["tasinan_video"], 2)
+        self.assertEqual(s["bilinmeyen"]["tasinan_video"], 1, "fazladan bag adi tasinmaz")
         self.assertTrue((D / "_Bilinmeyen" / "050 - Kayitsiz [KKKKKKKKKK1].mp4").exists())
 
     def test_ayni_fiziksel_dosyayi_gosteren_iki_satir_ayni_videolarda_kopya_sayilmaz(self):
@@ -1595,12 +1603,13 @@ class SesKapisi(unittest.TestCase):
     def setUp(self):
         import random
         self.tmp = Path(tempfile.mkdtemp(prefix="ytarsiv_ses_"))
-        for f in ("ytarsiv_core.py", "ytarsiv_core_cached.pyc"):
+        for f in ("ytarsiv_core.py", "ytarsiv_cekirdek.py"):
             shutil.copy2(HERE / f, self.tmp / f)
         for n in [m for m in sys.modules if m.startswith(("ytarsiv_core", "_ytarsiv_core"))]:
             del sys.modules[n]
         sys.path.insert(0, str(self.tmp))
         self.core = importlib.import_module("ytarsiv_core")
+        self.core._ag_oku = _ag_yok
         c = self.core._cached
         c.DOWNLOADS = self.tmp / "downloads"
         c.DOWNLOADS.mkdir()
@@ -1944,12 +1953,13 @@ class BagKapisi(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ytarsiv_bag_"))
-        for f in ("ytarsiv_core.py", "ytarsiv_core_cached.pyc"):
+        for f in ("ytarsiv_core.py", "ytarsiv_cekirdek.py"):
             shutil.copy2(HERE / f, self.tmp / f)
         for n in [m for m in sys.modules if m.startswith(("ytarsiv_core", "_ytarsiv_core"))]:
             del sys.modules[n]
         sys.path.insert(0, str(self.tmp))
         self.core = importlib.import_module("ytarsiv_core")
+        self.core._ag_oku = _ag_yok
         self.A = self.tmp / "A"
         self.B = self.tmp / "B"
         self.A.mkdir()
@@ -2011,7 +2021,7 @@ class BagKapisi(unittest.TestCase):
         import contextlib
         import types
         import importlib.util
-        yukleyici = importlib.machinery.SourcelessFileLoader("_ham_bag", str(HERE / "ytarsiv_core_cached.pyc"))
+        yukleyici = importlib.machinery.SourceFileLoader("_ham_bag", str(HERE / "ytarsiv_cekirdek.py"))
         raw = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ham_bag", yukleyici))
         yukleyici.exec_module(raw)
         kullanan = []
@@ -2030,12 +2040,13 @@ class EslestirmeKapisi(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ytarsiv_esle_"))
-        for f in ("ytarsiv_core.py", "ytarsiv_core_cached.pyc"):
+        for f in ("ytarsiv_core.py", "ytarsiv_cekirdek.py"):
             shutil.copy2(HERE / f, self.tmp / f)
         for n in [m for m in sys.modules if m.startswith(("ytarsiv_core", "_ytarsiv_core"))]:
             del sys.modules[n]
         sys.path.insert(0, str(self.tmp))
         self.core = importlib.import_module("ytarsiv_core")
+        self.core._ag_oku = _ag_yok
         c = self.core._cached
         c.DOWNLOADS = self.tmp / "downloads"
         c.DOWNLOADS.mkdir()
@@ -2732,6 +2743,172 @@ class SaglamlikStatik(unittest.TestCase):
         for yasak in ("cookies.txt", "tarayici-profil", "DevTools", "LOGIN_INFO", ".backup("):
             self.assertNotIn(yasak, gui, yasak)
         self.assertNotIn("yt-arsiv-cli", (HERE / "YT-Arsiv.spec").read_text(encoding="utf-8"))
+
+
+class YeniKapilar(unittest.TestCase):
+    """v1.3.0: yt-dlp guncelleme, arsiv yedegi, inmeyenler listesi."""
+    setUp, tearDown = Kapilar.setUp, Kapilar.tearDown
+    pid, dosya, satir = Kapilar.pid, Kapilar.dosya, Kapilar.satir
+
+    # --- INMEYENLER ---
+    def test_inmeyenler_yalniz_dosyasiz_aktifleri_nedeniyle_dondurur(self):
+        self.satir("AAAAAAAAAA1", "Klix", file_path=self.dosya("Klix", "001 - A [AAAAAAAAAA1].mp4", 10))
+        self.satir("BBBBBBBBBB1", "Klix")
+        self.satir("CCCCCCCCCC1", "Klix", status="unavailable")
+        self.satir("DDDDDDDDDD1", "Euro3")
+        for neden in ("info=None", "yas siniri"):
+            self.core.log_event(self.conn, "download_failed", "BBBBBBBBBB1", self.pid("Klix"), neden)
+        r = self.core.inmeyenler(self.conn)
+        self.assertEqual([(x["video_id"], x["deneme"]) for x in r], [("BBBBBBBBBB1", 2), ("DDDDDDDDDD1", 0)])
+        self.assertEqual(r[0]["neden"], "yas siniri", "SON neden gosterilir")
+        self.assertIn("denenmedi", r[1]["neden"])
+
+    # --- ARSIV YEDEGI ---
+    def _yedek(self, **k):
+        h = self.tmp / "disk2"
+        h.mkdir(exist_ok=True)
+        self.core.yedek_hedefi_denetle = lambda hedef: None          # testte tek disk var; ayni-disk kurali ayrica sinanir
+        return h / self.core.YEDEK_KLASORU, self.core.arsivi_yedekle(self.conn, h, log=lambda m: None, **k)
+
+    def test_yedek_ilk_ve_ikinci_calisma_bag_korur_ve_numara_degisince_kopyalamaz(self):
+        import os
+        D = self.core.DOWNLOADS
+        a = self.dosya("Klix", "001 - A [AAAAAAAAAA1].mp4", 5000)
+        self.satir("AAAAAAAAAA1", "Klix", file_path=a)
+        (D / "Euro3").mkdir()
+        os.link(D / a, D / "Euro3" / "007 - A [AAAAAAAAAA1].mp4")
+        (D / "Klix" / "002 - Yarim [PPPPPPPPPP1].f137.mp4").write_bytes(b"1")
+        (D / "Klix" / "003 - Yarim [PPPPPPPPPP2].mp4.part").write_bytes(b"1")
+        kok, o = self._yedek()
+        self.assertEqual((o["kopyalanan"], o["bag"], o["hata"], o["engel"]), (1, 1, 0, None))
+        y1, y2 = kok / "downloads" / "Klix" / "001 - A [AAAAAAAAAA1].mp4", kok / "downloads" / "Euro3" / "007 - A [AAAAAAAAAA1].mp4"
+        self.assertTrue(os.path.samefile(y1, y2), "sabit bag yedekte de sabit bag: yer iki kat tutulmaz")
+        self.assertFalse(os.path.samefile(y1, D / a), "yedek AYRI bir kopyadir")
+        self.assertEqual(len([x for x in (kok / "downloads").rglob("*") if x.is_file()]), 2, "yarim indirmeler yedeklenmez")
+        k = sqlite3.connect(kok / "videos.db")
+        self.assertEqual(k.execute("SELECT file_path FROM videos").fetchall(), [(a,)])
+        k.close()
+        self.assertEqual((self._yedek()[1]["kopyalanan"], self._yedek()[1]["ayni"]), (0, 2))
+        (D / a).rename(D / "Klix" / "015 - A [AAAAAAAAAA1].mp4")                # liste sirasi degisti
+        _k, o = self._yedek()
+        self.assertEqual(o["kopyalanan"], 0, "yeniden numaralanan dosya bastan kopyalanmaz")
+        self.assertTrue((kok / "downloads" / "Klix" / "015 - A [AAAAAAAAAA1].mp4").is_file())
+
+    def test_yedekten_silinmez_degisen_guncellenir_iptal_yarim_birakmaz(self):
+        D = self.core.DOWNLOADS
+        a = self.dosya("Klix", "001 - A [AAAAAAAAAA1].mp4", 5000)
+        kok, _o = self._yedek()
+        (D / a).unlink()
+        b = self.dosya("Klix", "002 - B [BBBBBBBBBB1].mp4", 700)
+        _k, o = self._yedek()
+        self.assertEqual((o["fazla"], o["kopyalanan"]), (1, 1))
+        self.assertTrue((kok / "downloads" / "Klix" / "001 - A [AAAAAAAAAA1].mp4").is_file(), "arsivden silinen yedekte kalir")
+        (D / b).write_bytes(b"y" * 900)
+        self._yedek()
+        self.assertEqual((kok / "downloads" / "Klix" / "002 - B [BBBBBBBBBB1].mp4").read_bytes(), b"y" * 900)
+        self.dosya("Klix", "003 - C [CCCCCCCCCC1].mp4", 700)
+        sayac = iter([False] * 2 + [True] * 50)
+        _k, o = self._yedek(should_cancel=lambda: next(sayac))
+        self.assertTrue(o["iptal"])
+        self.assertEqual([x.name for x in kok.rglob("*") if x.name.endswith(".kismi")], [])
+
+    def test_yedek_ayni_surucuye_alinmaz(self):
+        h = self.tmp / "disk2"
+        h.mkdir()
+        self.assertIn("aynı sürücüde", self.core.yedek_hedefi_denetle(h))
+        self.assertIn("bulunamadı", self.core.yedek_hedefi_denetle(self.tmp / "yok"))
+        o = self.core.arsivi_yedekle(self.conn, h, log=lambda m: None)
+        self.assertTrue(o["engel"])
+        self.assertEqual(list(h.iterdir()), [])
+
+    # --- YT-DLP GUNCELLEME ---
+    def _sahte_pypi(self, surum="2099.01.02", bozuk_ozet=False):
+        """Calisan kucuk bir yt_dlp / yt_dlp_ejs paketi ve PyPI cevabi (ag yok)."""
+        import hashlib
+        import io
+        import json
+        import zipfile
+
+        def paket(dosyalar):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                for ad, ic in dosyalar.items():
+                    z.writestr(ad, ic)
+            return b.getvalue()
+        govde = (f"class _V: __version__ = '{surum}'\nversion = _V\nclass utils:\n    class DownloadError(Exception): pass\n"
+                 "class YoutubeDL:\n    def __init__(self, *a, **k): pass\n    def __enter__(self): return self\n"
+                 "    def __exit__(self, *a): pass\n    def get_info_extractor(self, ad): return ad\n")
+        d = {f"yt_dlp-{surum}-py3-none-any.whl": paket({"yt_dlp/__init__.py": govde}),
+             "yt_dlp_ejs-0.9.9-py3-none-any.whl": paket({"yt_dlp_ejs/__init__.py": ""})}
+        istek = []
+
+        def ag(adres, en_cok):
+            istek.append(adres)
+            ad = adres.rsplit("/", 1)[1]
+            if ad in d:
+                return d[ad]
+            ejs = "yt-dlp-ejs" in adres
+            dosya = next(x for x in d if ("_ejs" in x) == ejs)
+            return json.dumps({"info": {"version": "0.9.9" if ejs else surum, "requires_python": ">=3.11", "yanked": False,
+                                        "requires_dist": ['yt-dlp-ejs==0.9.9; extra == "default"']},
+                               "urls": [{"filename": dosya, "url": "https://files.pythonhosted.org/" + dosya, "digests": {
+                                   "sha256": "0" * 64 if bozuk_ozet else hashlib.sha256(d[dosya]).hexdigest()}}]}).encode()
+        self.core._ag_oku = ag
+        return istek
+
+    def test_ytdlp_yeni_surum_devreye_girer_ve_acilista_kalir(self):
+        istek, gunluk, ilk = self._sahte_pypi(), [], self.core._yt_dlp.version.__version__
+        self.assertEqual(self.core.ytdlp_guncelle(log=gunluk.append), "2099.01.02", gunluk)
+        self.assertEqual(self.core.ortam_bilgisi()["yt_dlp"], "2099.01.02")
+        self.assertIs(self.core._cached.YoutubeDL, self.core._CappedYoutubeDL, "cekirdek de yeni surumu kullanir")
+        n = len(istek)
+        self.assertIsNone(self.core.ytdlp_guncelle(log=gunluk.append))
+        self.assertEqual(len(istek), n, "6 saat gecmeden yeniden bakilmaz")
+        self.core._bilesenleri_tak([])                                            # programla gelen surume donus
+        self.assertEqual(self.core._yt_dlp.version.__version__, ilk)
+        self.core._bilesenleri_tak(self.core._bilesen_kaydi()["dosyalar"])      # acilista yapilan
+        self.assertEqual(self.core._yt_dlp.version.__version__, "2099.01.02")
+        self.core._bilesenleri_tak([])
+
+    def test_ytdlp_bozuk_ozet_calismayan_surum_ve_ag_yokken_eldeki_kalir(self):
+        ilk = self.core._yt_dlp.version.__version__
+        for hazirla in (lambda: self._sahte_pypi(bozuk_ozet=True), lambda: setattr(self.core, "_ag_oku", _ag_yok),
+                        lambda: (self._sahte_pypi(), setattr(self.core, "_bilesen_dene", lambda d: False))):
+            hazirla()
+            gunluk = []
+            self.assertIsNone(self.core.ytdlp_guncelle(log=gunluk.append))
+            self.assertIn("eldeki surumle devam", gunluk[-1])
+            self.assertEqual(self.core._yt_dlp.version.__version__, ilk)
+            self.assertEqual(self.core._bilesen_kaydi()["dosyalar"], [])
+
+    def test_ytdlp_eski_surume_inmez_ve_yabanci_adres_okunmaz(self):
+        self._sahte_pypi(surum="2020.01.01")
+        self.assertIsNone(self.core.ytdlp_guncelle(log=self.fail))
+        kaynak = (HERE / "ytarsiv_core.py").read_text(encoding="utf-8")
+        self.assertIn('adres.startswith(("https://pypi.org/", "https://files.pythonhosted.org/"))', kaynak)
+
+
+class YeniStatik(unittest.TestCase):
+    def test_kapilar_tek_ve_gui_atlamaz(self):
+        core = (HERE / "ytarsiv_core.py").read_text(encoding="utf-8")
+        for kalip, n in (("urlopen(", 1), ("copystat(", 1), ("_db_kopyala(conn, ", 3), ("def _ytdlp_kur(", 1),
+                         ("import yt_dlp as _yt_dlp", 1), ("ytdlp_guncelle(log=log)", 1)):
+            self.assertEqual(core.count(kalip), n, kalip)
+        gui = (HERE / "YT-Arsiv-GUI.pyw").read_text(encoding="utf-8")
+        for yasak in ("urlopen", "pypi", "bilesenler", "shutil", "copy2", "_yedek_kopyala", "download_failed"):
+            self.assertNotIn(yasak, gui, yasak)
+        self.assertIn("core.arsivi_yedekle(", gui)
+        self.assertIn("core.inmeyenler(", gui)
+
+    def test_otomatik_tarama_yok(self):
+        """Kullanici istemedi (2026-12-25): uygulama Windows'a zamanlanmis gorev eklemez."""
+        for ad in ("ytarsiv_core.py", "YT-Arsiv-GUI.pyw"):
+            self.assertNotIn("schtasks", (HERE / ad).read_text(encoding="utf-8").lower(), ad)
+
+    def test_cekirdek_kaynagi_paketlenir(self):
+        self.assertIn('"ytarsiv_cekirdek"', (HERE / "YT-Arsiv.spec").read_text(encoding="utf-8"))
+        for ad in ("ytarsiv_core.py", "derle.py"):
+            self.assertNotIn("ytarsiv_core_cached.pyc", (HERE / ad).read_text(encoding="utf-8"), ad)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,11 @@ tespit edip ayrı izler, böylece arşivinizde hiçbir şey sessizce kaybolmaz.
 - Listeden çıkanlar / YouTube'da yayından kalkanlar için ayrı sekmeler (`_ListeDisi`, `_YayındanKalkan`)
 - `downloads` altındaki `_` ile başlayan her klasör otomatik bir "koleksiyon" sekmesi olur
 - Veritabanıyla bağı olmayan dosyaları `_Bilinmeyen` klasörüne toplar
+- `yt-dlp`'yi her taramanın başında kendiliğinden günceller (PyPI'den indirir, özetini doğrular, denemeden geçerse kullanır;
+  olmazsa eldeki sürümle devam eder). İndirilen sürüm `bilesenler\` klasöründe durur
+- İnmeyen videoları nedeni ve deneme sayısıyla `İnmeyenler` sekmesinde gösterir
+- Arşivin ikinci kopyasını başka bir diske alır (`Bakım ve Temizlik` → `Arşivi başka diske yedekle`): yalnız yeni ve değişen
+  dosyalar kopyalanır, yedekten hiçbir şey silinmez
 - "Aynı Videolar": farklı listelerdeki aynı videoları başlık, süre ve (isteğe bağlı) ses parmak iziyle bulur
 - Çok sayıda videonun listeden kaybolduğu durumda kendi başına karar vermez, size sorar
 - **Depolama:** birincil depo dolarsa yeni indirmeler ek depoya (başka sürücü/klasör) gider; hiçbir yerde yer yoksa indirme temiz durur
@@ -32,8 +37,8 @@ hepsi pakette gelir.
 
 ### Kaynaktan çalıştırma
 
-- Windows, **Python 3.14** (çekirdek `ytarsiv_core_cached.pyc` Python 3.14 bayt kodudur; başka sürümde çalışmaz)
-- `pip install yt-dlp`, ayrıca `ffmpeg` (PATH'te ya da `araclar\` içinde)
+- Windows, Python (3.14 ile sınandı)
+- `pip install -U yt-dlp yt-dlp-ejs`, ayrıca `ffmpeg` (PATH'te ya da `araclar\` içinde)
 - Ses parmak izi için `araclar\fpcalc.exe` (Chromaprint 1.5.1) depoda hazır gelir
   (kaynak ve sürüm: `araclar\KAYNAK.txt`, lisans notu: `THIRD-PARTY.md`)
 - Exe derlemek için: `pip install pyinstaller`, sonra `python derle.py --ffmpeg C:\yol\ffmpeg.exe`
@@ -127,7 +132,7 @@ python -m unittest test_kapi
 
 ## Notlar
 
-- `ytarsiv_core.py` çekirdeğin üstüne oturan ince bir kabuktur; çekirdek mantığın bir bölümü
-  derlenmiş `ytarsiv_core_cached.pyc` içindedir (kaynağı yoktur).
+- Çekirdek mantık `ytarsiv_cekirdek.py`, yan etkilerin geçtiği kapılar `ytarsiv_core.py` içindedir. `ytarsiv_core_cached.pyc`
+  çekirdeğin eski derlenmiş hâlidir; yalnız karşılaştırma için durur, program kullanmaz.
 - Tüm yazma/silme işlemleri tek kapılardan geçer; kapıyı atlayan kodu `test_kapi.py` yakalar.
 - Silme işlemleri kalıcıdır (dosyalar diskten silinir). Veritabanı yedeklenir ama silinen video dosyaları geri gelmez.

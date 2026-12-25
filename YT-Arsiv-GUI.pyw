@@ -247,10 +247,10 @@ class App:
         b.add_command(label="Elle eklenen klasörleri tara  ('_' ile başlayan klasörler)", command=self.on_scan_manual)
         b.add_separator()
         b.add_command(label="Aynı videoları göster  (kopya temizliği)", command=lambda: self._sekmeye_git("dup"))
-        b.add_command(label="Ses analizi: aynı video gruplarını karşılaştır", command=self.on_dup_ses_analizi)
-        b.add_command(label="Ses analizi: tüm arşiv", command=self.on_dup_ses_kutuphane)
         b.add_separator()
         b.add_command(label="Yayından kalkanları YouTube'da yeniden kontrol et", command=self.on_una_youtube_kontrol)
+        b.add_separator()
+        b.add_command(label="Arşivi başka diske yedekle...", command=self.on_arsiv_yedekle)
         return b
 
     def _sekmeye_git(self, anahtar):
@@ -329,6 +329,7 @@ class App:
         self._build_tab_search()
         self._build_tab_lost()           # TEMIZLIK (gozden gecirilecekler)
         self._build_tab_unavailable()
+        self._build_tab_inmeyen()
         self._build_tab_duplicates()
         self._build_tab_history()        # KAYIT
         self._build_log_panel()  # gunluk paned'in ALT bolumune eklenir
@@ -687,6 +688,45 @@ class App:
 
         # Side-index: ayni video_id farkli playlistlerde olabilir, dogru kayda ulasmak icin
         self._lost_index = {}  # tree iid -> (video_id, playlist_id)
+
+    # ---------------- Inmeyenler sekmesi: listede olup dosyasi inmemis videolar ve nedeni (core.inmeyenler) ----------------
+
+    def _build_tab_inmeyen(self):
+        f = ttk.Frame(self.nb)
+        self.nb.add(f, text="İnmeyenler")
+        self._sekme["inmeyen"] = f
+        top = ttk.Frame(f)
+        top.pack(side="top", fill="x", padx=4, pady=4)
+        self.inmeyen_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.inmeyen_var, font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Button(top, text="YouTube'da aç", command=self.on_inmeyen_ac).pack(side="right", padx=2)
+        cols = ("title", "playlist", "neden", "deneme", "son", "video_id")
+        self.tv_inmeyen = ttk.Treeview(f, columns=cols, show="headings", selectmode="browse")
+        for c, ad, w in zip(cols, ("Başlık", "Playlist", "Neden inmiyor", "Deneme", "Son deneme", "Video ID"),
+                            (330, 120, 420, 70, 135, 115)):
+            self.tv_inmeyen.heading(c, text=ad)
+            self.tv_inmeyen.column(c, width=w, anchor="w" if c in ("title", "playlist", "neden") else "center")
+        vsb = ttk.Scrollbar(f, orient="vertical", command=self.tv_inmeyen.yview)
+        self.tv_inmeyen.configure(yscrollcommand=vsb.set)
+        self.tv_inmeyen.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tv_inmeyen.bind("<Double-1>", lambda e: self.on_inmeyen_ac())
+
+    def _refresh_inmeyen(self):
+        self.tv_inmeyen.delete(*self.tv_inmeyen.get_children())
+        rows = core.inmeyenler(self.conn)
+        for r in rows:
+            self.tv_inmeyen.insert("", "end", values=(
+                r["title"] or "(başlık yok)", r["playlist"] or "?", r["neden"], r["deneme"] or "-",
+                (r["son"] or "")[:16].replace("T", " "), r["video_id"]))
+        self.inmeyen_var.set(f"Listede olup inmemiş {len(rows)} video  -  her taramada yeniden denenir" if rows
+                             else "Listelerdeki bütün videolar inmiş.")
+        self._sekme_sayisi("inmeyen", "İnmeyenler", len(rows))
+
+    def on_inmeyen_ac(self):
+        sec = self.tv_inmeyen.selection()
+        if sec:
+            webbrowser.open("https://www.youtube.com/watch?v=" + str(self.tv_inmeyen.item(sec[0], "values")[5]))
 
     # ---------------- Yayindan Kalkan sekmesi ----------------
     # Yayindan kalkan = YouTube'da artik erisilemeyen (ozel/silinmis) video.  Yerel dosya cogu zaman TEK kopyadir;
@@ -1291,6 +1331,7 @@ class App:
         self._refresh_playlists()
         self._refresh_lost()
         self._refresh_unavailable()
+        self._refresh_inmeyen()
         self._refresh_duplicates()
         self._refresh_history()
         self._refresh_manual_tabs()
@@ -2072,6 +2113,46 @@ class App:
         self.status_var.set("İptal istendi - süren adım bitince duracak...")
         self.log("[iptal istendi - mevcut indirme bitince duracak]")
 
+    def on_arsiv_yedekle(self):
+        """Arsivin ikinci kopyasi (core.arsivi_yedekle): yer secilir, yalniz yeni/degisen dosyalar kopyalanir, yedekten silinmez."""
+        if self._mesgul():
+            return
+        hedef = filedialog.askdirectory(parent=self.root, title="Yedeğin konacağı diski ya da klasörü seçin",
+                                        initialdir=core.yedek_hedefi() or None)
+        if not hedef:
+            return
+        engel = core.yedek_hedefi_denetle(hedef)
+        if engel:
+            messagebox.showwarning("Arşiv yedeği", engel)
+            return
+        self._is_basladi("Yedekleniyor...")
+        sonuc = {}
+
+        def worker():
+            conn = core.init_db()
+            try:
+                sonuc.update(core.arsivi_yedekle(
+                    conn, hedef, log=self._enqueue_log, should_cancel=self.cancel_flag.is_set,
+                    durum=lambda m: self.root.after(0, lambda: self.status_var.set(m))))
+            except Exception as e:
+                self._enqueue_log(f"[!] Beklenmeyen hata: {e}\n{traceback.format_exc()}")
+                sonuc.update(hata=1, engel=str(e))
+            finally:
+                conn.close()
+                self.root.after(0, bitti)
+
+        def bitti():
+            if sonuc.get("iptal"):
+                self._is_bitti("Yedekleme iptal edildi (kopyalananlar duruyor, sonraki yedek kaldığı yerden sürer).")
+            elif sonuc.get("hata"):
+                self._is_bitti("Yedek EKSİK - ayrıntı günlükte.")
+                messagebox.showwarning("Arşiv yedeği", sonuc.get("engel") or f"{sonuc['hata']} dosya yedeklenemedi; ayrıntı günlükte.")
+            else:
+                self._is_bitti(f"Yedek tamam: {sonuc['kopyalanan']} dosya kopyalandı ({sonuc['bayt'] / 2 ** 30:.1f} GB).")
+
+        self.worker = threading.Thread(target=self._kilitli(worker), daemon=True)
+        self.worker.start()
+
     def on_open_root(self):
         self._open_in_explorer(core.ROOT)
 
@@ -2576,8 +2657,8 @@ class App:
             ttk.Label(ic, text=ad, font=("Segoe UI", 10, "bold")).grid(row=i, column=0, sticky="nw", pady=2)
             ttk.Label(ic, text=str(deger), wraplength=self._px(640), justify="left").grid(row=i, column=1, sticky="w", padx=self._px(14), pady=2)
         ttk.Label(ic, justify="left", wraplength=self._px(900), style="Soluk.TLabel",
-                  text="YouTube sık değişir; indirmeler birden çalışmaz olursa yt-dlp eskimiş olabilir: proje sayfasından yeni sürümü "
-                       "indirin. Çerez dosyası yalnızca YouTube oturum istediğinde (yaş sınırlı video, \"bot musun\" kontrolü) "
+                  text="YouTube sık değişir; bu yüzden yt-dlp her taramanın başında kendiliğinden güncellenir (en çok 6 saatte bir bakılır). "
+                       "Çerez dosyası yalnızca YouTube oturum istediğinde (yaş sınırlı video, \"bot musun\" kontrolü) "
                        "kullanılır; hesabınızın oturum bilgisini içerir, kimseyle paylaşmayın.\n"
                        "\"YouTube'a giriş yap\": ayrı bir tarayıcı penceresi açılır; giriş yapıp pencereyi KAPATIN. Bir kez yeterlidir, "
                        "çerez eskirse program kendisi tazeler. Chrome'da Video İndirici eklentisi varsa gerek yoktur: çerezi o günceller. YouTube, indirme yapan hesabı kısıtlayabilir: yedek bir hesap önerilir."

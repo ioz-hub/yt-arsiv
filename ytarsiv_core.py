@@ -1,32 +1,48 @@
-"""YT-Arsiv core loader: source recovery shim for the verified cached build."""
+"""YT-Arsiv kapilari: cekirdegi (ytarsiv_cekirdek.py) yukler, yan etkilerin tamamini tek kapilardan gecirir."""
 import difflib
-import importlib.machinery
 import re
 from datetime import datetime as _datetime
 from pathlib import Path
 import os as _os_yol
 import sys as _sys_yol
-SURUM = "1.2.0"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
+SURUM = "1.3.0"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
 # Donmus (PyInstaller exe) surumde veri/arac/cekirdek dosyalari exe'nin yaninda durur; kaynaktan calismada bu dosyanin yaninda.
 UYGULAMA_DIZINI = (Path(_sys_yol.executable).resolve().parent if getattr(_sys_yol, "frozen", False)
                    else Path(__file__).resolve().parent)
+
+
+def _bilesen_modulleri_at():
+    """Yuklu yt-dlp'yi bellekten cikarir (sonraki import yenisini alsin).  yt-dlp'nin meta_path'e koydugu eklenti bulucusu da gider:
+    kalirsa silinen eski surumun dosyasini arar ve HER import'u bozar."""
+    _sys_yol.meta_path[:] = [b for b in _sys_yol.meta_path if type(b).__module__.split(".")[0] != "yt_dlp"]
+    for ad in [m for m in _sys_yol.modules if m.split(".")[0] in ("yt_dlp", "yt_dlp_ejs", "yt_dlp_plugins")]:
+        del _sys_yol.modules[ad]
+
+
+if _sys_yol.argv[1:2] == ["--bilesen-dene"]:
+    # Indirilen yt-dlp'yi AYRI SURECTE deneme (bkz. ytdlp_guncelle): exe kendini bu argumanla calistirir, arayuz acilmaz.  Cikis 0 = calisiyor.
+    try:
+        _sys_yol.path[:0] = _sys_yol.argv[2:]
+        import yt_dlp as _deneme
+        import yt_dlp_ejs as _deneme_ejs  # noqa: F401
+        with _deneme.YoutubeDL({"quiet": True, "js_runtimes": {"deno": {}, "node": {}}}) as _y:
+            _y.get_info_extractor("Youtube")
+        _os_yol._exit(0 if _os_yol.path.normcase(_deneme.__file__).startswith(_os_yol.path.normcase(_sys_yol.argv[2])) else 3)
+    except BaseException:                                   # noqa: BLE001 - her sorun "bu surum kullanilmaz" demektir
+        _os_yol._exit(2)
 ARAC_DIZINI = UYGULAMA_DIZINI / "araclar"
 if ARAC_DIZINI.is_dir():      # ffmpeg.exe / fpcalc.exe buraya konabilir; yt-dlp ffmpeg'i PATH'ten bulur
     _os_yol.environ["PATH"] = str(ARAC_DIZINI) + _os_yol.pathsep + _os_yol.environ.get("PATH", "")
-_cached_path = UYGULAMA_DIZINI / "ytarsiv_core_cached.pyc"
-CEKIRDEK_PYTHON = (3, 14)          # cekirdek bu surumun bayt kodudur (kaynagi yok): baska surumde 'bad magic number' ile cokerdi
-if _sys_yol.version_info[:2] != CEKIRDEK_PYTHON:
-    raise ImportError(
-        "YT-Arsiv cekirdegi Python %d.%d bayt kodudur; bu Python surumuyle (%d.%d) calismaz. "
-        "Python %d.%d kurun ya da hazir exe surumunu kullanin."
-        % (CEKIRDEK_PYTHON + tuple(_sys_yol.version_info[:2]) + CEKIRDEK_PYTHON))
-if not _cached_path.is_file():
-    raise ImportError(f"cekirdek dosyasi bulunamadi: {_cached_path}")
 import importlib.util
-_loader = importlib.machinery.SourcelessFileLoader("_ytarsiv_core_cached", str(_cached_path))
-_cached = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ytarsiv_core_cached", _loader))
-_sys_yol.modules["_ytarsiv_core_cached"] = _cached      # load_module() (3.15'te kaldiriliyor) ile ayni kayit
-_loader.exec_module(_cached)
+# Cekirdek (ytarsiv_cekirdek.py) her yuklemede TAZE bir modul olarak kurulur; exe'de PYZ'nin icinden gelir.  __file__ uygulama klasorunu
+# gostermeli: cekirdek videos.db / config.json / downloads yerini ondan bulur (exe'de gecici klasoru gosterirdi).
+_cekirdek_yolu = UYGULAMA_DIZINI / "ytarsiv_cekirdek.py"
+_spec = (importlib.util.find_spec("ytarsiv_cekirdek") if getattr(_sys_yol, "frozen", False)
+         else importlib.util.spec_from_file_location("ytarsiv_cekirdek", _cekirdek_yolu))
+_cached = importlib.util.module_from_spec(_spec)
+_cached.__file__ = str(_cekirdek_yolu)
+_sys_yol.modules["_ytarsiv_core_cached"] = _cached
+_spec.loader.exec_module(_cached)
 globals().update({k: v for k, v in _cached.__dict__.items() if k not in {"__name__", "__loader__", "__package__"}})
 # Eski "001 - ID - baslik" adlarini da tanit.
 # Fallback olarak sona ekliyoruz: normal "[videoID]" deseni once denensin, aksi
@@ -301,15 +317,18 @@ def hata_nedeni(ham):
     return re.split(r"\. (?:See|Use|Please)\b|;  ?please report", metin)[0].strip()[:160]
 
 
-try:
+def _ytdlp_kur():
+    """yt-dlp'yi (yeniden) yukler ve cekirdege takar: acilista bir kez, guncellemeden sonra bir kez daha.  Takan TEK yer."""
+    global _yt_dlp, _CappedYoutubeDL, YoutubeDL
     import yt_dlp as _yt_dlp
 
     class _CappedYoutubeDL(_yt_dlp.YoutubeDL):
         _with_cookies = False
         FORMAT_ZORLA = None     # yarim indirmeyi surdururken mevcut parcalarin format kimliklerini zorlar
 
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
+        def __init__(self, params=None, *args, **kwargs):
+            # YouTube bicimlerinin tamami icin JavaScript calistirici gerekir; kurulu olan (deno / Node.js 22+) kullanilir, yoksa etkisiz
+            super().__init__({"js_runtimes": {"deno": {}, "node": {}}, **(params or {})}, *args, **kwargs)
             self.add_progress_hook(_ilerleme_kancasi)      # TEK ilerleme kapisi (dinleyen yoksa hicbir sey yapmaz)
 
         def save_cookies(self):
@@ -364,8 +383,138 @@ try:
             return super().process_video_result(info_dict, download)
 
     _cached.YoutubeDL = YoutubeDL = _CappedYoutubeDL
-except ImportError:
-    pass
+
+
+# ---------------------------------------------------------------------------
+# KAPI: YT-DLP GUNCELLEME.  YouTube sik degisir, eski yt-dlp indiremez olur.  Her taramanin basinda (en cok BILESEN_ARALIGI'nda bir)
+# PyPI'ye bakilir; yeni surum bilesenler\\ klasorune iner, SHA-256'si PyPI kaydiyla karsilastirilir, AYRI SURECTE denenir ve ancak
+# calisiyorsa hemen devreye girer.  Herhangi bir adim tutmazsa eldeki surumle devam edilir: tarama bu yuzden ASLA durmaz.
+#   ytdlp_guncelle     KONTROLOR        _ag_oku          internetten okuyan TEK yer (yalniz pypi.org / files.pythonhosted.org)
+#   _bilesenleri_tak   sys.path'e ekleyen TEK yer        _bilesen_dene    ayri surecte deneme
+# ---------------------------------------------------------------------------
+import hashlib as _hashlib
+import json as _json_bilesen
+import urllib.request as _url
+
+BILESEN_DIZINI = UYGULAMA_DIZINI / "bilesenler"
+BILESEN_KAYDI = BILESEN_DIZINI / "etkin.json"        # {"dosyalar": ["yt_dlp-...whl", "yt_dlp_ejs-...whl"], "denetim": epoch}
+BILESEN_ARALIGI = 6 * 3600                            # sn
+_BILESEN_ADI_RE = re.compile(r"yt_dlp(_ejs)?-[0-9.]+-py3-none-any\.whl")
+
+
+def _bilesen_kaydi():
+    try:
+        k = _json_bilesen.loads(BILESEN_KAYDI.read_text(encoding="utf-8"))
+        dosyalar = [a for a in k["dosyalar"] if _BILESEN_ADI_RE.fullmatch(a) and (BILESEN_DIZINI / a).is_file()]
+        return {"dosyalar": dosyalar if len(dosyalar) == len(k["dosyalar"]) else [], "denetim": float(k["denetim"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"dosyalar": [], "denetim": 0.0}
+
+
+def _bilesen_kaydi_yaz(dosyalar):
+    import time
+    BILESEN_DIZINI.mkdir(exist_ok=True)
+    gecici = BILESEN_KAYDI.with_suffix(".tmp")
+    gecici.write_text(_json_bilesen.dumps({"dosyalar": dosyalar, "denetim": time.time()}), encoding="utf-8")
+    gecici.replace(BILESEN_KAYDI)
+
+
+def _bilesenleri_tak(dosyalar):
+    """Verilen indirilmis surumu (bos liste: programla gelen surumu) yukler.  Yuklenemezse istisna firlatir."""
+    onek = _os_yol.path.normcase(str(BILESEN_DIZINI)) + _os_yol.sep
+    _sys_yol.path[:] = [y for y in _sys_yol.path if not _os_yol.path.normcase(str(y)).startswith(onek)]
+    _sys_yol.path[:0] = [str(BILESEN_DIZINI / a) for a in dosyalar]
+    for y in [y for y in _sys_yol.path_importer_cache if _os_yol.path.normcase(str(y)).startswith(onek)]:
+        del _sys_yol.path_importer_cache[y]
+    _bilesen_modulleri_at()
+    _ytdlp_kur()
+
+
+def _ag_oku(adres, en_cok):
+    if not adres.startswith(("https://pypi.org/", "https://files.pythonhosted.org/")):
+        raise OSError("beklenmeyen adres")
+    with _url.urlopen(_url.Request(adres, headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as y:
+        veri = y.read(en_cok + 1)
+    if len(veri) > en_cok:
+        raise OSError("beklenenden buyuk")
+    return veri
+
+
+def _pypi(paket, surum=None):
+    """Doner: (surum, wheel kaydi, gerekler).  surum verilmezse en yeni kararli surum."""
+    j = _json_bilesen.loads(_ag_oku(f"https://pypi.org/pypi/{paket}/{surum + '/' if surum else ''}json", 20_000_000))
+    en_az = re.search(r">=\s*3\.(\d+)", j["info"].get("requires_python") or "")
+    if j["info"].get("yanked") or (en_az and _sys_yol.version_info[1] < int(en_az[1])):
+        raise ValueError("surum bu programa uygun degil")
+    dosya = next(d for d in j["urls"] if _BILESEN_ADI_RE.fullmatch(d["filename"]))
+    return j["info"]["version"], dosya, j["info"].get("requires_dist") or []
+
+
+def _bilesen_indir(kayit):
+    hedef = BILESEN_DIZINI / kayit["filename"]
+    veri = _ag_oku(kayit["url"], 30_000_000)
+    if _hashlib.sha256(veri).hexdigest() != kayit["digests"]["sha256"]:
+        raise ValueError("indirilen dosyanin SHA-256 ozeti tutmuyor")
+    BILESEN_DIZINI.mkdir(exist_ok=True)
+    gecici = hedef.with_suffix(".tmp")
+    gecici.write_bytes(veri)
+    gecici.replace(hedef)
+    return hedef.name
+
+
+def _bilesen_dene(dosyalar):
+    komut = [_sys_yol.executable] + ([] if getattr(_sys_yol, "frozen", False) else [str(Path(__file__).resolve())])
+    return _surec.run([*komut, "--bilesen-dene", *(str(BILESEN_DIZINI / a) for a in dosyalar)], stdin=_surec.DEVNULL,
+                      stdout=_surec.DEVNULL, stderr=_surec.DEVNULL, timeout=90,
+                      creationflags=getattr(_surec, "CREATE_NO_WINDOW", 0)).returncode == 0
+
+
+def _surum_no(metin):
+    return tuple(int(x) for x in re.findall(r"\d+", str(metin)))
+
+
+def ytdlp_guncelle(log=print):
+    """KONTROLOR.  Doner: yeni surum numarasi | None (guncel / az once bakildi / olmadi).  Hata firlatmaz."""
+    import time
+    kayit = _bilesen_kaydi()
+    if 0 <= time.time() - kayit["denetim"] < BILESEN_ARALIGI:
+        return None
+    try:
+        eldeki = _yt_dlp.version.__version__ if _yt_dlp else "0"
+        surum, dosya, gerekler = _pypi("yt-dlp")
+        if _surum_no(surum) <= _surum_no(eldeki):
+            _bilesen_kaydi_yaz(kayit["dosyalar"])
+            return None
+        log(f"yt-dlp guncelleniyor: {eldeki} -> {surum}")
+        ejs = next(m[1] for g in gerekler if (m := re.match(r"yt-dlp-ejs==([0-9.]+)", g)))
+        yeni = [_bilesen_indir(dosya), _bilesen_indir(_pypi("yt-dlp-ejs", ejs)[1])]
+        if not _bilesen_dene(yeni):
+            _bilesen_kaydi_yaz(kayit["dosyalar"])
+            raise ValueError("yeni surum denemede calismadi")
+        try:
+            _bilesenleri_tak(yeni)
+        except Exception:
+            _bilesenleri_tak(kayit["dosyalar"])
+            raise
+        _bilesen_kaydi_yaz(yeni)
+        for eski in BILESEN_DIZINI.iterdir():
+            if _BILESEN_ADI_RE.fullmatch(eski.name) and eski.name not in yeni:
+                eski.unlink(missing_ok=True)
+        log(f"[+] yt-dlp {surum} devrede")
+        return surum
+    except Exception as e:                                  # noqa: BLE001 - guncelleme hicbir zaman taramayi durdurmaz
+        log(f"  [i] yt-dlp guncellenemedi, eldeki surumle devam ediliyor: {hata_nedeni(e) or type(e).__name__}")
+        return None
+
+
+_yt_dlp = None
+try:
+    _bilesenleri_tak(_bilesen_kaydi()["dosyalar"])
+except Exception:                                           # noqa: BLE001 - indirilen surum bozuksa programla gelene don
+    try:
+        _bilesenleri_tak([])
+    except ImportError:
+        pass
 
 # Ardisik indirmeler arasinda rastgele bekleme (YouTube bot kontrolunu azaltmak icin).
 DOWNLOAD_PAUSE_SECONDS = (30, 60)
@@ -811,6 +960,17 @@ def _cerez_tazele():
 YEDEK_SAYISI = 10
 
 
+def _db_kopyala(conn, hedef):
+    """Acik veritabaninin tutarli kopyasini alan TEK yer (yarim kopya hedef adiyla gorunmez)."""
+    gecici = hedef.with_suffix(".tmp")
+    kopya = _sqlite3.connect(str(gecici))
+    try:
+        conn.backup(kopya)
+    finally:
+        kopya.close()
+    gecici.replace(hedef)
+
+
 def veritabanini_yedekle(conn, neden="gunluk", log=print):
     """Doner: yazilan yedek (Path) | None (bugun zaten var / kayit yok / yazilamadi).  Hata taramayi durdurmaz."""
     klasor = Path(_cached.DB_PATH).parent / "yedek"
@@ -820,12 +980,7 @@ def veritabanini_yedekle(conn, neden="gunluk", log=print):
         if hedef.exists() or not conn.execute("SELECT 1 FROM videos LIMIT 1").fetchone():
             return None
         klasor.mkdir(exist_ok=True)
-        kopya = _sqlite3.connect(str(gecici))
-        try:
-            conn.backup(kopya)
-        finally:
-            kopya.close()
-        gecici.replace(hedef)
+        _db_kopyala(conn, hedef)
         for eski in sorted(klasor.glob(f"videos-{neden}-*.db"))[:-YEDEK_SAYISI]:
             eski.unlink()
         return hedef
@@ -1322,12 +1477,21 @@ _BILINMEYEN_YOKSAY = {"desktop.ini", "thumbs.db", ".ds_store"}
 _BILINMEYEN_GECICI_UZANTI = {".part", ".ytdl", ".temp", ".tmp"}
 
 
+def _dosya_kimligi(yol):
+    try:
+        return os.stat(yol)
+    except OSError:
+        return None
+
+
 def _bilinmeyen_plani(conn):
     """YALNIZ OKUR.  Doner: {'dosyalar': [(Path, 'video'|'yan')], 'video_toplam', 'video_bagsiz', 'atlanan_baglanabilir',
-    'atlanan_gecici'}.  Bagsiz = hicbir videos.file_path'in gostermedigi dosya; baglanabilir = adindaki [video_id]'nin DB
+    'atlanan_gecici', 'atlanan_ek_ad'}.  Bagsiz = hicbir videos.file_path'in gostermedigi dosya; ek ad = kayitli bir dosyanin sabit
+    bagla ikinci adi (yer tutmaz) -> dokunulmaz (tasininca ayni video _Bilinmeyen'de ikinci kez listeleniyordu); baglanabilir = adindaki [video_id]'nin DB
     kaydi var ama o kaydin dosyasi yok (scan_and_relink_files baglar) -> dokunulmaz; gecici = yarim indirme parcasi."""
     kok = Path(_cached.DOWNLOADS)
-    sonuc = {"dosyalar": [], "video_toplam": 0, "video_bagsiz": 0, "atlanan_baglanabilir": 0, "atlanan_gecici": 0}
+    sonuc = {"dosyalar": [], "video_toplam": 0, "video_bagsiz": 0, "atlanan_baglanabilir": 0, "atlanan_gecici": 0,
+             "atlanan_ek_ad": 0}
     if not kok.is_dir():
         return sonuc
     bagli = set()
@@ -1338,6 +1502,7 @@ def _bilinmeyen_plani(conn):
             bagli.add(os.path.normcase(str(p)))
         if not (p and p.exists()):
             dosyasiz_idler.add(r["video_id"])
+    kayitli_kimlik = {(st.st_dev, st.st_ino) for y in bagli if (st := _dosya_kimligi(y)) and st.st_nlink > 1}
     bagli_govde = {}                    # klasor -> {bagli videolarin govdeleri (kucuk harf)}
     for yol in bagli:
         klasor, ad = os.path.split(yol)
@@ -1347,7 +1512,8 @@ def _bilinmeyen_plani(conn):
         if goreli.parts and (goreli.parts[0] == BILINMEYEN_DIR or goreli.parts[0] in _ARSIV_ADLARI):
             continue                  # hedef klasor + cevrimdisi arsivler (_ListeDisi/_YayındanKalkan) bilerek ayri tutulan yerel klasorler
         govdeler = bagli_govde.get(os.path.normcase(klasor), set())
-        for ad in dosyalar:
+        ek_adlar = set()
+        for ad in sorted(dosyalar, key=lambda a: os.path.splitext(a)[1].lower() not in VIDEO_EXTENSIONS):     # once videolar
             if ad.lower() in _BILINMEYEN_YOKSAY:
                 continue
             yol = os.path.join(klasor, ad)
@@ -1364,11 +1530,16 @@ def _bilinmeyen_plani(conn):
                 if m and m.group(1) in dosyasiz_idler:
                     sonuc["atlanan_baglanabilir"] += 1
                     continue
+                st = _dosya_kimligi(yol)
+                if st and (st.st_dev, st.st_ino) in kayitli_kimlik:
+                    sonuc["atlanan_ek_ad"] += 1
+                    ek_adlar.add(os.path.normcase(govde))
+                    continue
                 sonuc["video_bagsiz"] += 1
                 sonuc["dosyalar"].append((Path(yol), "video"))
             else:
                 kucuk = os.path.normcase(ad)            # govdelerle AYNI kucultme ('\u0130'.lower() iki karakter olur, normcase degistirmez)
-                if any(kucuk.startswith(g + ".") for g in govdeler):
+                if any(kucuk.startswith(g + ".") for g in govdeler | ek_adlar):
                     continue                       # bagli bir videonun yan dosyasi
                 sonuc["dosyalar"].append((Path(yol), "yan"))
     return sonuc
@@ -1380,7 +1551,7 @@ def bilinmeyenleri_tasi(conn, log=print, kuru=False, zorla=False):
     Koruma: bagsiz video orani BILINMEYEN_EN_COK_ORAN'i (ve 20 dosyayi) asarsa TASIMAZ (zorla=True ile asilir)."""
     plan = _bilinmeyen_plani(conn)
     ozet = {"tasinan_video": 0, "tasinan_yan": 0, "atlanan_baglanabilir": plan["atlanan_baglanabilir"],
-            "atlanan_gecici": plan["atlanan_gecici"], "durdu": None, "dosyalar": plan["dosyalar"]}
+            "atlanan_gecici": plan["atlanan_gecici"], "atlanan_ek_ad": plan["atlanan_ek_ad"], "durdu": None, "dosyalar": plan["dosyalar"]}
     if not plan["dosyalar"]:
         return ozet
     if not zorla and plan["video_bagsiz"] > 20 and plan["video_bagsiz"] > BILINMEYEN_EN_COK_ORAN * max(1, plan["video_toplam"]):
@@ -3263,13 +3434,14 @@ _sync_two_phase_ham = sync_two_phase
 
 
 def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_phase=None, zorla=False):
-    """Tarama kontrolorunun TEK kapisi: engel denetimi -> yedek -> yerel isler -> tarama -> indirme -> 4) dosya eslestirme.
+    """Tarama kontrolorunun TEK kapisi: engel denetimi -> yt-dlp guncelleme -> yedek -> yerel isler -> tarama -> indirme -> 4) dosya eslestirme.
     Arsiv yerinde degilse tarama BASLAMAZ, ozet['engel'] nedeni tasir (zorla=True: kullanici yine de istedi)."""
     engel = None if zorla else tarama_engeli(conn)
     if engel:
         log(f"\n[!] TARAMA BASLATILMADI: {engel}")
         return {"new": 0, "removed": 0, "unavailable": 0, "errors": 0, "playlists": 0,
                 "linked_existing": 0, "redownload_small": 0, "deferred": 0, "local": {}, "engel": engel}
+    ytdlp_guncelle(log=log)
     veritabanini_yedekle(conn, log=log)
     _IS_BAG.conn = conn                    # download_video ara vermeden once BU baglantinin bekleyen yazmalarini kaydeder
     _IS_BAG.iptal = should_cancel          # indirme beklemesi Iptal'e basilinca hemen biter (bkz. _bekle)
@@ -3563,3 +3735,188 @@ def find_duplicates(conn, include_inactive=False):
     _tasinanlari_ayikla(conn, result)        # kutuphane ses gruplari da eklendi: tasinan (ayni dosyayi paylasan) satirlar yine cikarilir
     _ayni_dosya_satirlarini_tekille(result)
     return result
+
+
+# ---------------------------------------------------------------------------
+# KAPI: INMEYENLER.  Listede olup dosyasi hala inmemis videolar, kac kez denendigi ve son nedeniyle.  YALNIZ OKUR.
+# ---------------------------------------------------------------------------
+def inmeyenler(conn):
+    satirlar = conn.execute("""
+        SELECT v.video_id, v.playlist_id, v.title, v.uploader, COALESCE(NULLIF(p.alias, ''), p.title) AS playlist,
+               (SELECT COUNT(*) FROM events e WHERE e.event_type='download_failed' AND e.video_id=v.video_id
+                       AND e.playlist_id=v.playlist_id) AS deneme,
+               (SELECT e.details FROM events e WHERE e.event_type='download_failed' AND e.video_id=v.video_id
+                       AND e.playlist_id=v.playlist_id ORDER BY e.id DESC LIMIT 1) AS neden,
+               (SELECT MAX(e.timestamp) FROM events e WHERE e.event_type='download_failed' AND e.video_id=v.video_id
+                       AND e.playlist_id=v.playlist_id) AS son
+        FROM videos v JOIN playlists p ON p.id=v.playlist_id
+        WHERE v.status='active' AND v.file_path IS NULL AND p.url NOT LIKE ?
+        ORDER BY deneme DESC, son DESC""", (f"{MANUAL_URL_PREFIX}%",)).fetchall()
+    sonuc = []
+    for r in satirlar:
+        r = dict(r)
+        if not r["deneme"]:
+            r["neden"] = "henüz denenmedi (sonraki taramada inecek)"
+        elif r["neden"] in (None, "", "info=None"):
+            r["neden"] = "neden kaydedilmemiş (eski sürümle denendi)"
+        sonuc.append(r)
+    return sonuc
+
+
+# ---------------------------------------------------------------------------
+# KAPI: ARSIV YEDEGI (baska diske ikinci kopya).  Yalniz yeni/degisen dosyalar kopyalanir; sabit baglar yedekte de sabit bag olur
+# (yer sismez); arsivde yeniden numaralanan dosya yedekte TASINIR, yeniden kopyalanmaz.  Yedekten HICBIR SEY silinmez: arsivden
+# silinmis dosya yedekte kalir (sayisi raporlanir).  Uygulama ve veritabani da kopyalanir: yedek klasoru tek basina calisir.
+#   yedek_hedefi_denetle  yer uygun mu       arsivi_yedekle  KONTROLOR       _yedek_kopyala  yedege yazan TEK yer
+# ---------------------------------------------------------------------------
+YEDEK_KLASORU = "YT-Arsiv-yedek"
+_YEDEK_UYGULAMA = ("YT-Arsiv.exe", "Baslat.bat", "README.md", "araclar", "bilesenler")
+
+
+def yedek_hedefi():
+    """Son kullanilan yedek yeri (klasor yolu) ya da ''."""
+    return str(_depo_ham_ayar().get("yedek_hedefi") or "")
+
+
+def yedek_hedefi_denetle(hedef):
+    """Uygunsa None, degilse kullaniciya gosterilecek neden."""
+    h = Path(hedef)
+    if not h.is_dir():
+        return f"Klasör bulunamadı: {h}"
+    for kok in tum_depolar():
+        if kok.is_dir() and kok.stat().st_dev == h.stat().st_dev:
+            return (f"Seçilen yer arşivle aynı sürücüde ({kok.drive or kok}). O sürücü bozulursa yedek de gider; "
+                    "başka bir disk seçin.")
+    return None
+
+
+class _YedekIptal(Exception):
+    pass
+
+
+def _yedek_kopyala(kaynak, hedef, should_cancel):
+    """kaynak -> hedef: once '.kismi' adiyla, bitince yerine (yarim dosya yedek sanilmaz).  Tarih korunur."""
+    hedef.parent.mkdir(parents=True, exist_ok=True)
+    gecici = hedef.with_name(hedef.name + ".kismi")
+    try:
+        with open(kaynak, "rb") as g, open(gecici, "wb") as c:
+            while parca := g.read(8 * _MIB):
+                if should_cancel():
+                    raise _YedekIptal
+                c.write(parca)
+        _shutil_depo.copystat(kaynak, gecici)
+        gecici.replace(hedef)
+    except BaseException:
+        gecici.unlink(missing_ok=True)
+        raise
+
+
+def _yedek_listesi(kok):
+    """{goreli yol: stat} (yarim indirmeler ve gecici dosyalar haric)."""
+    liste = {}
+    for klasor, _alt, dosyalar in os.walk(kok):
+        for ad in dosyalar:
+            govde, uzanti = os.path.splitext(ad)
+            if uzanti.lower() in _BILINMEYEN_GECICI_UZANTI | {".kismi", ".tmp"} or _PARCA_RE.search(govde) or _PARCA_RE.search(ad):
+                continue
+            yol = os.path.join(klasor, ad)
+            st = _dosya_kimligi(yol)
+            if st:
+                liste[os.path.relpath(yol, kok)] = st
+    return liste
+
+
+def _yedek_ayni(a, b):
+    return a.st_size == b.st_size and abs(a.st_mtime - b.st_mtime) <= 2          # exFAT tarihi 2 sn'ye yuvarlar
+
+
+def _yedek_adi(goreli):
+    """Yeniden numaralama / klasor degisimiyle degismeyen ad: numara oneki atilir."""
+    return os.path.normcase(NUMBER_PREFIX_RE.sub("", os.path.basename(goreli)))
+
+
+def _yedekle_agac(kok, hedef_kok, ozet, durum, should_cancel):
+    kaynak, eski = _yedek_listesi(kok), _yedek_listesi(hedef_kok)
+    eski_ad = {os.path.normcase(g): g for g in eski}
+    bosta = {}                                         # arsivde artik olmayan yedek dosyalari: (ad, boyut) -> [goreli]
+    kaynak_ad = {os.path.normcase(g) for g in kaynak}
+    for g, st in eski.items():
+        if os.path.normcase(g) not in kaynak_ad:
+            bosta.setdefault((_yedek_adi(g), st.st_size), []).append(g)
+    yazilan = {}                                       # kaynak dosya kimligi -> yedekteki yolu (sabit baglar icin)
+    for i, (g, st) in enumerate(sorted(kaynak.items()), 1):
+        if should_cancel():
+            raise _YedekIptal
+        if i % 25 == 0 or st.st_size > 50 * _MIB:
+            durum(f"Yedekleniyor: {i}/{len(kaynak)}   -   {os.path.basename(g)[:60]}")
+        hedef, kimlik = hedef_kok / g, (st.st_dev, st.st_ino)
+        var = eski.get(eski_ad.get(os.path.normcase(g)))
+        ilk = yazilan.get(kimlik) if st.st_nlink > 1 else None
+        try:
+            if ilk and var and os.path.samefile(ilk, hedef):
+                ozet["ayni"] += 1
+            elif ilk and (hedef.parent.mkdir(parents=True, exist_ok=True) or _bagla(ilk, hedef)):
+                ozet["bag"] += 1
+            elif var and _yedek_ayni(st, var):
+                ozet["ayni"] += 1
+            else:
+                aday = next((e for e in bosta.get((_yedek_adi(g), st.st_size), []) if _yedek_ayni(st, eski[e])), None)
+                if aday:
+                    bosta[(_yedek_adi(g), st.st_size)].remove(aday)
+                    hedef.parent.mkdir(parents=True, exist_ok=True)
+                    (hedef_kok / aday).replace(hedef)
+                    ozet["tasinan"] += 1
+                else:
+                    if _depo_bos(hedef_kok) < st.st_size + 200 * _MIB:
+                        raise OSError(28, "yedek diskinde yer kalmadi")
+                    _yedek_kopyala(Path(kok) / g, hedef, should_cancel)
+                    ozet["kopyalanan"] += 1
+                    ozet["bayt"] += st.st_size
+            yazilan.setdefault(kimlik, hedef)
+        except OSError as e:
+            if e.errno == 28:
+                raise
+            ozet["hata"] += 1
+            ozet["hatalar"].append(f"{g}: {e}")
+    ozet["fazla"] += sum(len(v) for v in bosta.values())
+
+
+def arsivi_yedekle(conn, hedef, log=print, durum=lambda m: None, should_cancel=lambda: False):
+    """KONTROLOR.  Doner: ozet {'kopyalanan','bayt','bag','tasinan','ayni','fazla','hata','iptal','engel','klasor'}."""
+    ozet = {"kopyalanan": 0, "bayt": 0, "bag": 0, "tasinan": 0, "ayni": 0, "fazla": 0, "hata": 0, "hatalar": [],
+            "iptal": False, "engel": yedek_hedefi_denetle(hedef), "klasor": str(Path(hedef) / YEDEK_KLASORU)}
+    if ozet["engel"]:
+        log(f"[!] YEDEK BASLATILMADI: {ozet['engel']}")
+        return ozet
+    kok = Path(ozet["klasor"])
+    log(f"\n=== ARSIV YEDEGI -> {kok} ===")
+    try:
+        kok.mkdir(exist_ok=True)
+        _ayar_yaz({"yedek_hedefi": str(Path(hedef))})
+        for i, depo in enumerate(tum_depolar()):
+            if depo.is_dir():
+                _yedekle_agac(depo, kok / ("downloads" if i == 0 else f"ek-depo-{i}"), ozet, durum, should_cancel)
+            else:
+                log(f"  [!] depo takili degil, yedeklenmedi: {depo}")
+                ozet["hata"] += 1
+        for ad in _YEDEK_UYGULAMA:
+            kaynak = UYGULAMA_DIZINI / ad
+            for dosya in ([kaynak] if kaynak.is_file() else [p for p in kaynak.rglob("*") if p.is_file()] if kaynak.is_dir() else []):
+                h = kok / dosya.relative_to(UYGULAMA_DIZINI)
+                if not (h.is_file() and _yedek_ayni(dosya.stat(), h.stat())):
+                    _yedek_kopyala(dosya, h, should_cancel)
+        _db_kopyala(conn, kok / "videos.db")            # en son: kayitlar kopyalanmis dosyalari gosterir
+    except _YedekIptal:
+        ozet["iptal"] = True
+    except (OSError, _sqlite3.Error, AyarHatasi) as e:
+        ozet["hata"] += 1
+        ozet["engel"] = f"Yedek yarıda kaldı: {e}"
+        log(f"  [!] {ozet['engel']}")
+    for h in ozet["hatalar"][:20]:
+        log(f"  [!] yedeklenemedi: {h}")
+    log(f"{'[iptal] yedek yarida kesildi' if ozet['iptal'] else '[+] yedek bitti' if not ozet['hata'] else '[!] yedek EKSIK'}: "
+        f"{ozet['kopyalanan']} dosya kopyalandi ({ozet['bayt'] / 2 ** 30:.1f} GB), {ozet['tasinan']} yeniden adlandirildi, "
+        f"{ozet['bag']} sabit bag, {ozet['ayni']} zaten guncel, {ozet['hata']} hata")
+    if ozet["fazla"]:
+        log(f"  [i] arsivde artik olmayan {ozet['fazla']} dosya yedekte duruyor (silinmedi)")
+    return ozet

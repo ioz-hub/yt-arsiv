@@ -13,6 +13,7 @@ config.json
 
 # Uretilen / yerel
 __pycache__/
+bilesenler/
 *.pyc
 !ytarsiv_core_cached.pyc
 CLAUDE.md

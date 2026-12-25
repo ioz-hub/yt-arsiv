@@ -9,15 +9,14 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 ONEDIR = os.environ.get("YTARSIV_ONEDIR") == "1"
 
 # yt-dlp modulleri exe'nin icine (PYZ) gomulur; ayrica kaynak .py dosyalari DISARI cikarilmaz (eskiden ~1050 dosya).
-yt_hidden = collect_submodules("yt_dlp")
-yt_datas = collect_data_files("yt_dlp", include_py_files=False)
+yt_hidden = collect_submodules("yt_dlp") + collect_submodules("yt_dlp_ejs")
+yt_datas = collect_data_files("yt_dlp", include_py_files=False) + collect_data_files("yt_dlp_ejs", include_py_files=False)
 IKON = os.path.join("ikon", "yt-arsiv.ico")                       # exe simgesi (Gezgin / gorev cubugu) - ikon\ikon_uret.py uretir
 gui_datas = yt_datas + [(IKON, "ikon")]                           # GUI penceresi simgesi: exe icine gomulur (sys._MEIPASS\ikon)
 
-# Derlenmis cekirdek (ytarsiv_core_cached.pyc) icinde bu moduller var; PyInstaller .pyc'nin icini analiz etmedigi icin
-# acikca belirtilir.
+# Cekirdek (ytarsiv_cekirdek) adiyla yuklendigi icin PyInstaller onu kendisi bulamaz; ikisinin kullandigi moduller acikca belirtilir.
 GIZLI = yt_hidden + [
-    "ytarsiv_core", "sqlite3", "json", "shutil", "datetime", "time", "re", "pathlib", "difflib",
+    "ytarsiv_core", "ytarsiv_cekirdek", "sqlite3", "json", "shutil", "datetime", "time", "re", "pathlib", "difflib",
     "importlib.machinery", "tkinter", "tkinter.ttk", "tkinter.messagebox", "tkinter.simpledialog", "tkinter.filedialog",
 ]
 
