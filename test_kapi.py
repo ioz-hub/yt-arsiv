@@ -1645,6 +1645,56 @@ class SesKapisi(unittest.TestCase):
         s, _ = self.core._iz_benzerligi(self.a, self.c)
         self.assertLess(s, 0.62)
 
+    def test_kayar_olcum_uzun_intro_ayni_kayit_sayilir(self):
+        """Basta 37 sn'lik (eski +-30 sn taramasinin DISINDA) fazlalik: ortusen kisim ayniysa 'ayni kayit'."""
+        import random
+        rnd = random.Random(7)
+        intro = [rnd.getrandbits(32) for _ in range(300)]
+        uzun = intro + self.a[:648]
+        s, blok = self.core._iz_benzerligi(self.a, uzun)
+        self.assertGreater(s, 0.95)
+        self.assertGreater(blok, 0.85, "ortusen kisim ayni: blok yuksek")
+        self.assertEqual(self.core.ses_etiketi(s, blok), "ayni")
+        s2, blok2 = self.core._iz_benzerligi(uzun, self.a)           # simetrik
+        self.assertEqual(self.core.ses_etiketi(s2, blok2), "ayni")
+
+    def test_kayar_olcum_ortak_parca_farkli_yapi_benzer_olur_ayni_degil(self):
+        """Yalniz 37 sn'lik ortak parca (farkli yapi): benzerlik yuksek ama 'ayni kayit' denmez (silme onerilmez)."""
+        import random
+        rnd = random.Random(11)
+        ortak = self.a[100:400]
+        d = [rnd.getrandbits(32) for _ in range(400)] + ortak + [rnd.getrandbits(32) for _ in range(248)]
+        s, blok = self.core._iz_benzerligi(self.a, d)
+        self.assertGreater(s, 0.90, "ortak 30 sn'lik aralik bulunmali (eski tek pencere kacirirdi)")
+        self.assertLess(blok, 0.85)
+        self.assertEqual(self.core.ses_etiketi(s, blok), "benzer")
+
+    def test_kisa_ortusme_ayni_kayit_denmez(self):
+        ortak = self.a[100:340]                                       # ~30 sn
+        import random
+        rnd = random.Random(5)
+        d = [rnd.getrandbits(32) for _ in range(500)] + ortak + [rnd.getrandbits(32) for _ in range(208)]
+        s, blok = self.core._iz_benzerligi(self.a, d)
+        self.assertNotEqual(self.core.ses_etiketi(s, blok), "ayni")
+
+    def test_algoritma_gocu_kayitli_ciftleri_izlerden_yeniden_hesaplar(self):
+        c = self.core
+        c._ses_tablolari(self.conn)
+        c._ses_iz_yaz(self.conn, "A#1000", 1000, 200, self.a)
+        c._ses_iz_yaz(self.conn, "B#1000", 1000, 205, self.kayik)
+        c._ses_cift_yaz(self.conn, "A#1000", "B#1000", 1000, 1000, 0.55, 0.5, algo=1)        # eski algoritmanin yanlis sonucu
+        c._ses_cift_yaz(self.conn, "A#1000", "Z#1000", 1000, 1000, 0.80, 0.8, algo=1)        # izi olmayan cift
+        self.conn.commit()
+        self.assertEqual(c._ses_algo_gocu(self.conn), 1)
+        b = self.conn.execute("SELECT boyut_a, benzerlik, blok, hesaplandi FROM ses_eslesme WHERE kimlik_b='B#1000'").fetchone()
+        self.assertGreater(b[1], 0.99)
+        self.assertEqual(c.ses_etiketi(b[1], b[2]), "ayni")
+        self.assertTrue(b[3].endswith(f"|a{c.SES_ALGO}"))
+        z = self.conn.execute("SELECT boyut_a, boyut_b FROM ses_eslesme WHERE kimlik_b='Z#1000'").fetchone()
+        self.assertEqual(tuple(z), (-1, -1), "izi olmayan cift gecersiz kilinir (bir sonraki analizde yeniden hesaplanir), silinmez")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM ses_eslesme").fetchone()[0], 2)
+        self.assertEqual(c._ses_algo_gocu(self.conn), 0, "ikinci acilista tekrar hesaplanmaz")
+
     def test_etiketler_esikleri(self):
         e = self.core.ses_etiketi
         self.assertEqual(e(0.96, 0.95), "ayni")
@@ -2342,6 +2392,64 @@ class StatikKapilar(unittest.TestCase):
         gui.App._kuyruk_calistir(sahte)                                  # hata siradakini durdurmaz, gunluge yazilir
         self.assertEqual(sahte._kuyruk, [])
         self.assertTrue(any("basarisiz" in s and "bozuk" in s for s in gunluk), gunluk)
+
+    def _gui_modulu(self, ad):
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location(ad, HERE / "YT-Arsiv-GUI.pyw")
+        gui = importlib.util.module_from_spec(spec)
+        cwd = os.getcwd()
+        sys.path.insert(0, str(HERE))
+        try:
+            spec.loader.exec_module(gui)
+        finally:
+            sys.path.remove(str(HERE))
+            os.chdir(cwd)
+        return gui
+
+    def test_gui_bos_yer_gostergesi_sabit_kendi_sayaciyla_ve_hatada_bosalmaz(self):
+        import types
+        src = (HERE / "YT-Arsiv-GUI.pyw").read_text(encoding="utf-8")
+        self.assertEqual(src.count("self.bos_var.set("), 1, "bos yer metnini YALNIZ _bos_yer_guncelle yazar")
+        for ad in ("_ozet_guncelle", "_ilerleme_guncelle", "_refresh_playlists", "_ilerleme"):
+            govde = re.search(rf"    def {ad}\(self.*?(?=\n    def )", src, re.S).group(0)
+            self.assertNotIn("bos_var", govde, f"{ad} sabit gostergeye dokunuyor")
+        self.assertNotIn("GB boş", re.search(r"    def _ozet_guncelle\(self.*?(?=\n    def )", src, re.S).group(0),
+                         "bos yer ozet metninden cikti: indirme ozeti silince kaybolmasin")
+        self.assertIn("self._bos_yer_guncelle()", re.search(r"        self\._ilerleme_guncelle\(\)\n        self\._bos_yer_guncelle\(\)", src).group(0))
+        gui = self.gui_bos = self._gui_modulu("gui_bos_yer")
+        zamanlayici, depolar = [], [[{"yol": "E:/YT-Arsiv/downloads", "ana": True, "var": True, "bos": int(217.5 * 2 ** 30), "toplam": 1, "kayit": None}]]
+        sahte = types.SimpleNamespace(bos_var=types.SimpleNamespace(son=None), root=types.SimpleNamespace(
+            after=lambda ms, f: zamanlayici.append(ms)))
+        sahte.bos_var.set = lambda m: setattr(sahte.bos_var, "son", m)
+        sahte._bos_yer_guncelle = lambda: None
+        gercek = gui.core.depo_durumu
+        try:
+            gui.core.depo_durumu = lambda conn=None: depolar[0]
+            gui.App._bos_yer_guncelle(sahte)
+            self.assertEqual(sahte.bos_var.son, "Boş yer: 217.5 GB")
+            depolar[0] = depolar[0] + [{"yol": "J:/arsiv", "ana": False, "var": True, "bos": 10 * 2 ** 30, "toplam": 1, "kayit": None},
+                                       {"yol": "K:/yok", "ana": False, "var": False, "bos": 0, "toplam": 0, "kayit": None}]
+            gui.App._bos_yer_guncelle(sahte)
+            self.assertEqual(sahte.bos_var.son, "Boş yer: 217.5 GB  (+10.0 GB ek depo)")
+            son = sahte.bos_var.son
+
+            def bozuk(conn=None):
+                raise OSError("surucu cikarildi")
+            gui.core.depo_durumu = bozuk
+            gui.App._bos_yer_guncelle(sahte)
+            self.assertEqual(sahte.bos_var.son, son, "hata olunca gosterge bosalmaz, son deger kalir")
+            self.assertEqual(zamanlayici, [3000, 3000, 3000], "hata olsa da sayac yeniden kurulur")
+        finally:
+            gui.core.depo_durumu = gercek
+
+    def test_gui_ozet_yalniz_liste_ve_video_sayisi(self):
+        import types
+        gui = self._gui_modulu("gui_ozet")
+        sahte = types.SimpleNamespace(ozet_var=types.SimpleNamespace(son=None))
+        sahte.ozet_var.set = lambda m: setattr(sahte.ozet_var, "son", m)
+        gui.App._ozet_guncelle(sahte, [{"active": 3}, {"active": None}, {"active": 5}])
+        self.assertEqual(sahte.ozet_var.son, "3 liste  ·  8 aktif video")
 
     def test_gui_ilerleme_ve_gunluk_dosyasi_tek_kapidan(self):
         src = (HERE / "YT-Arsiv-GUI.pyw").read_text(encoding="utf-8")

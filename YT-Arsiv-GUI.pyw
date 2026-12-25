@@ -159,6 +159,7 @@ class App:
         self._poll_log_queue()
         self._kuyruk_isle()
         self._ilerleme_guncelle()
+        self._bos_yer_guncelle()
 
     # ---------------- UI ----------------
 
@@ -294,6 +295,10 @@ class App:
         durum = ttk.Frame(self.root)
         durum.pack(side="bottom", fill="x")
         ttk.Separator(durum, orient="horizontal").pack(side="top", fill="x")
+        # SABIT bos yer gostergesi (en sag): kendi sayaciyla yenilenir (_bos_yer_guncelle); liste yenileme, indirme ve tarama
+        # durum metinlerini silse de bu etiket yerinde kalir.  Yalniz _bos_yer_guncelle yazar.
+        self.bos_var = tk.StringVar(value="")
+        ttk.Label(durum, textvariable=self.bos_var, anchor="e", width=28).pack(side="right", padx=(self._px(4), self._px(10)))
         self.cancel_btn = ttk.Button(durum, text="İptal", command=self.on_cancel, state="disabled")
         self.cancel_btn.pack(side="right", padx=(2, self._px(8)), pady=self._px(3))
         # sagdan sola: [Iptal] [genel cubuk] %genel  |  [sarki cubugu] sarki %   (indirme yokken ikisi de bos)
@@ -467,6 +472,22 @@ class App:
             self.yuzde_var.set("")
             self.sarki_progress.configure(value=0)
             self.sarki_var.set("")
+
+    def _bos_yer_guncelle(self):
+        """Durum cubugunun SAG ucundaki sabit bos yer gostergesi (3 sn'de bir, arayuz is parcaciginda).  Tek kaynak core.depo_durumu();
+        liste yenilemeden / indirmeden / taramadan bagimsizdir.  Hata olursa son deger KALIR (gosterge bosalmaz)."""
+        try:
+            depolar = core.depo_durumu()
+            ana = next(d for d in depolar if d["ana"])
+            metin = f"Boş yer: {ana['bos'] / 2 ** 30:.1f} GB"
+            ek = sum(d["bos"] for d in depolar if not d["ana"] and d["var"])
+            if ek:
+                metin += f"  (+{ek / 2 ** 30:.1f} GB ek depo)"
+            self.bos_var.set(metin)
+        except Exception:
+            pass
+        finally:
+            self.root.after(3000, self._bos_yer_guncelle)
 
     def _ilerleme_bildirimi(self, bilgi: dict):
         """core.ilerleme_dinle dinleyicisi: ISCI is parcaciginda cagrilir; widget'a dokunmaz, yalniz degeri saklar."""
@@ -1459,14 +1480,10 @@ class App:
                     break
 
     def _ozet_guncelle(self, listeler):
-        """Durum cubugunun sagindaki ozet: liste / video sayisi + birincil depodaki bos yer (core.depo_durumu kapisindan)."""
+        """Durum cubugundaki ozet: liste / aktif video sayisi.  Bos yer BURADA degil: sabit gosterge _bos_yer_guncelle."""
         try:
             n_video = sum(int(r["active"] or 0) for r in listeler)
-            metin = f"{len(listeler)} liste  ·  {n_video} aktif video"
-            ana = next((d for d in core.depo_durumu(self.conn) if d["ana"]), None)
-            if ana and ana["var"]:
-                metin += f"  ·  {ana['bos'] / 2 ** 30:.1f} GB boş"
-            self.ozet_var.set(metin)
+            self.ozet_var.set(f"{len(listeler)} liste  ·  {n_video} aktif video")
         except Exception:
             self.ozet_var.set("")
 

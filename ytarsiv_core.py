@@ -6,7 +6,7 @@ from datetime import datetime as _datetime
 from pathlib import Path
 import os as _os_yol
 import sys as _sys_yol
-SURUM = "1.1.1"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
+SURUM = "1.1.2"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
 # Donmus (PyInstaller exe) surumde veri/arac/cekirdek dosyalari exe'nin yaninda durur; kaynaktan calismada bu dosyanin yaninda.
 UYGULAMA_DIZINI = (Path(_sys_yol.executable).resolve().parent if getattr(_sys_yol, "frozen", False)
                    else Path(__file__).resolve().parent)
@@ -2310,33 +2310,93 @@ def _fpcalc_iz(yol, zaman_asimi=180):
     return sure, iz
 
 
+SES_ALGO = 2                      # karsilastirma algoritmasi surumu: degisince kayitli ciftler izlerden yeniden hesaplanir
+SES_BLOK_SN = 10                  # kayar olcum blogu (yarisi ortusen bloklar)
+SES_KAYAR_SN = 30                 # 'benzerlik' = en iyi KESINTISIZ 30 sn'lik aralik (intro/outro/yapi farki puani dusurmesin)
+SES_MIN_ORTUSME_SN = 45           # bundan kisa ortusmeyle 'ayni kayit' denmez (blok = 0)
+SES_OY_ESIK = 6                   # kayma adayi: ayni kaymada en az bu kadar birebir ortak iz degeri
+SES_SIK_YER = 12                  # b'de bu kadar yerden FAZLA gecen deger (sessizlik / tekrarlayan kalip) oy vermez
+
+
+def _iz_kayma_adaylari(a, b, en=3):
+    """a ile b arasinda birebir ortak iz degerlerinin OY verdigi en olasi kaymalar (b konumu - a konumu), sinirsiz
+    uzaklikta: 40 sn'lik intro farki da bulunur.  Ucuz (sozluk aramasi); kesin olcum _kayar_benzerlik'te."""
+    indeks = {}
+    for p, v in enumerate(b):
+        indeks.setdefault(v, []).append(p)
+    oy = {}
+    for i, v in enumerate(a):
+        yer = indeks.get(v)
+        if yer and len(yer) <= SES_SIK_YER:
+            for pb in yer:
+                oy[pb - i] = oy.get(pb - i, 0) + 1
+    puan = {s: oy.get(s - 1, 0) + oy.get(s, 0) + oy.get(s + 1, 0) for s in oy}
+    secilen = []
+    for s, p in sorted(puan.items(), key=lambda x: -x[1]):
+        if p < SES_OY_ESIK:
+            break
+        if all(abs(s - t) > 4 for t in secilen):
+            secilen.append(s)
+            if len(secilen) >= en:
+                break
+    return secilen
+
+
+def _kayar_benzerlik(a, b, s):
+    """b[i+s] ~ a[i] varsayimiyla YALNIZ iki izin ortusen kismini olcer (ortusmeyen bas/son zaten disarida kalir).
+    Doner: (en_iyi_kesintisiz_30sn, tum_bloklarin_medyani, ortusme_sn) ya da None."""
+    bas, son = max(0, -s), min(len(a), len(b) - s)
+    blok = int(SES_BLOK_SN / SES_BIRIM)
+    adim = max(1, blok // 2)
+    oranlar = []
+    for i in range(bas, son - blok + 1, adim):
+        h = sum((x ^ y).bit_count() for x, y in zip(a[i:i + blok], b[i + s:i + s + blok]))
+        oranlar.append(1 - h / (32 * blok))
+    ortusme = (son - bas) * SES_BIRIM
+    k = max(1, round((SES_KAYAR_SN - SES_BLOK_SN) / (SES_BLOK_SN / 2)) + 1)        # 30 sn = 5 blok
+    if not oranlar or ortusme < SES_KAYAR_SN:
+        return None
+    kayar = max(sum(oranlar[i:i + k]) / len(oranlar[i:i + k]) for i in range(max(1, len(oranlar) - k + 1)))
+    return kayar, _statistics.median(oranlar), ortusme
+
+
 def _iz_benzerligi(a, b):
-    """(benzerlik, blok_medyani): a'nin ortasindan alinan ~37 sn'lik parcayi b icinde +-SES_KAYMA_SN kaydirarak
-    en iyi eslesme (0..1); sonra o kaymayla 20 sn'lik bloklarin medyani.  Ayni kayit ~0.95+, rastgele ~0.5-0.6."""
+    """(benzerlik, blok_medyani) - TEK karsilastirma kapisi.  Tum sarkiyi degil KAYAN ARALIKLA olcer:
+      benzerlik   = iki izin en iyi hizalamasindaki en iyi kesintisiz 30 sn'lik ortusme (0..1).  Hizalama (kayma) once
+                    birebir ortak iz degerlerinin oyuyla (sinirsiz kayma) bulunur, ayrica eski +-SES_KAYMA_SN taramasi
+                    da denenir; baslangictaki/sondaki fazlalik ya da farkli yapi ortusen aralik iyiyse puani dusurmez.
+      blok_medyani= ayni hizalamada ORTUSEN kisimdaki 10 sn'lik bloklarin medyani ('ayni kayit' icin yuksek olmali);
+                    ortusme SES_MIN_ORTUSME_SN'den kisaysa 0.
+    Ayni kayit ~0.95+, farkli surum (ayni ses, farkli yapi) benzerlik yuksek / blok dusuk, rastgele ~0.5-0.6."""
     pencere = min(300, len(a) // 2, len(b) // 2)
     if pencere < 60:
         return 0.0, 0.0
+    # 1) eski yontem: a'nin ortasindaki ~37 sn'lik parca, b'de +-SES_KAYMA_SN (alt sinir olarak korunur)
     maks = int(SES_KAYMA_SN / SES_BIRIM)
     orta = len(a) // 2 - pencere // 2
     parca = a[orta:orta + pencere]
-    en_iyi, en_k = 0.0, 0
+    pencere_puani, eski_k = 0.0, 0
     for k in range(-maks, maks + 1):
         j = orta + k
         if j < 0 or j + pencere > len(b):
             continue
         h = sum((x ^ y).bit_count() for x, y in zip(parca, b[j:j + pencere]))
         o = 1 - h / (32 * pencere)
-        if o > en_iyi:
-            en_iyi, en_k = o, k
-    blok = int(20 / SES_BIRIM)
-    oranlar = []
-    for bas in range(0, len(a) - blok + 1, blok):
-        j = bas + en_k
-        if j < 0 or j + blok > len(b):
+        if o > pencere_puani:
+            pencere_puani, eski_k = o, k
+    # 2) kayar aralik: oyla bulunan kaymalar + eski kayma
+    en = None                                       # (puan, blok_medyani)
+    for s in [eski_k] + [x for x in _iz_kayma_adaylari(a, b) if x != eski_k]:
+        r = _kayar_benzerlik(a, b, s)
+        if r is None:
             continue
-        h = sum((x ^ y).bit_count() for x, y in zip(a[bas:bas + blok], b[j:j + blok]))
-        oranlar.append(1 - h / (32 * blok))
-    return en_iyi, (_statistics.median(oranlar) if oranlar else 0.0)
+        kayar, medyan, ortusme = r
+        puan = max(kayar, pencere_puani) if s == eski_k else kayar
+        if en is None or puan > en[0]:
+            en = (puan, medyan if ortusme >= SES_MIN_ORTUSME_SN else 0.0)
+    if en is None:
+        return pencere_puani, 0.0
+    return max(en[0], pencere_puani), en[1]
 
 
 def ses_etiketi(benzerlik, blok=1.0):
@@ -2398,10 +2458,11 @@ def _ses_iz_yaz(conn, anahtar, boyut, sure, iz):
                  (anahtar, boyut, sure, _array.array("I", iz).tobytes(), _datetime.now().isoformat(timespec="seconds")))
 
 
-def _ses_cift_yaz(conn, a, b, boyut_a, boyut_b, benzerlik, blok):
+def _ses_cift_yaz(conn, a, b, boyut_a, boyut_b, benzerlik, blok, algo=None):
     conn.execute("INSERT OR REPLACE INTO ses_eslesme (kimlik_a, kimlik_b, boyut_a, boyut_b, benzerlik, blok, hesaplandi) "
                  "VALUES (?,?,?,?,?,?,?)",
-                 (a, b, boyut_a, boyut_b, benzerlik, blok, _datetime.now().isoformat(timespec="seconds")))
+                 (a, b, boyut_a, boyut_b, benzerlik, blok,
+                  _datetime.now().isoformat(timespec="seconds") + f"|a{SES_ALGO if algo is None else algo}"))   # sonek = algoritma surumu
 
 
 def _ses_ham_yollar(dups):
@@ -2839,7 +2900,44 @@ def _ses_goc(conn):
                 "SELECT yol_a, yol_b, boyut_a, boyut_b, benzerlik, blok FROM ses_cift").fetchall():
             (ka, ba), (kb, bb) = sorted(((kimlik(a, ba), ba), (kimlik(b, bb), bb)))
             if ka != kb:
-                _ses_cift_yaz(conn, ka, kb, ba, bb, bs, blok)
+                _ses_cift_yaz(conn, ka, kb, ba, bb, bs, blok, algo=1)      # eski algoritmanin sonucu: _ses_algo_gocu yeniden hesaplar
+    conn.commit()
+    return n
+
+
+def _ses_algo_gocu(conn):
+    """Karsilastirma algoritmasi degisince (SES_ALGO) KAYITLI cift sonuclarini kayitli izlerden yeniden hesaplar (ucuz:
+    fpcalc calismaz, ~0.03 sn/cift).  Yazma TEK kapidan (_ses_cift_yaz); silme yok.  Izi artik bulunmayan / boyutu
+    degisen cift 'boyut=-1' ile gecersiz kilinir (bir sonraki analizde yeniden hesaplanir).  Doner: yeniden hesaplanan cift."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ses_eslesme'").fetchone() \
+            or not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ses_iz'").fetchone():
+        return 0
+    eski = conn.execute("SELECT kimlik_a, kimlik_b, boyut_a, boyut_b, benzerlik FROM ses_eslesme "
+                        "WHERE hesaplandi IS NULL OR hesaplandi NOT LIKE ?", (f"%|a{SES_ALGO}",)).fetchall()
+    if not eski:
+        return 0
+    onbellek = {}
+
+    def iz_al(kimlik, boyut):
+        if kimlik not in onbellek:
+            satir = conn.execute("SELECT boyut, sure, iz FROM ses_iz WHERE kimlik=?", (kimlik,)).fetchone()
+            if satir and satir[0] == boyut:
+                arr = _array.array("I")
+                arr.frombytes(satir[2])
+                onbellek[kimlik] = (satir[1], list(arr))
+            else:
+                onbellek[kimlik] = None
+        return onbellek[kimlik]
+
+    n = 0
+    for a, b, ba, bb, bs in eski:
+        ia, ib = iz_al(a, ba), iz_al(b, bb)
+        if ia is None or ib is None:
+            _ses_cift_yaz(conn, a, b, -1, -1, bs, None)
+            continue
+        benzerlik, blok = (None, None) if not _sure_yakin(ia[0], ib[0]) else _iz_benzerligi(ia[1], ib[1])
+        _ses_cift_yaz(conn, a, b, ba, bb, benzerlik, blok)
+        n += 1
     conn.commit()
     return n
 
@@ -2851,6 +2949,7 @@ def init_db():
     conn = _init_db_orig()
     try:
         _ses_goc(conn)
+        _ses_algo_gocu(conn)
     except Exception:
         conn.rollback()           # goc basarisizsa acilisi bozma; eski tablolar yerinde, bir sonraki acilista tekrar denenir
     return conn
