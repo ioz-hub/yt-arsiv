@@ -6,7 +6,7 @@ from datetime import datetime as _datetime
 from pathlib import Path
 import os as _os_yol
 import sys as _sys_yol
-SURUM = "1.1.2"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
+SURUM = "1.2.0"                    # uygulama surumu: TEK tanim (GUI / CLI / yayin etiketi bununla ayni olmali)
 # Donmus (PyInstaller exe) surumde veri/arac/cekirdek dosyalari exe'nin yaninda durur; kaynaktan calismada bu dosyanin yaninda.
 UYGULAMA_DIZINI = (Path(_sys_yol.executable).resolve().parent if getattr(_sys_yol, "frozen", False)
                    else Path(__file__).resolve().parent)
@@ -264,6 +264,43 @@ LONG_VIDEO_FORMAT = "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
 # YouTube "bot degilim" kontrolu icin: bu dosya varsa yt-dlp cerezi buradan okur (yoksa hicbir sey degismez).
 COOKIES_FILE = UYGULAMA_DIZINI / "cookies.txt"
 
+# ---------------------------------------------------------------------------
+# KAPI: INDIRME HATASININ NEDENI.  Cekirdek yt-dlp'yi 'ignoreerrors + quiet' ile calistirir: hata firlamaz, yalniz stderr'e yazilir;
+# konsolsuz pencerede neden KAYBOLUYOR, gunlukte yalniz "HATA: indirilemedi" kaliyordu.  Ayni ayar yuzunden "hata firlarsa cerezle
+# yeniden dene" adimi da indirmede HIC calismiyordu.  Neden _CappedYoutubeDL.report_error'da yakalanir (is parcacigina ozel).
+# ---------------------------------------------------------------------------
+import threading as _thr_hata
+
+_HATA = _thr_hata.local()                    # .ham = son yt-dlp hatasi (ham metin), .neden = son indirmenin kisa nedeni
+_GIRIS_GEREK_RE = re.compile(r"confirm you|confirm your age", re.I)      # bot kontrolu / yas siniri: oturum cerezi ister
+_HATA_ACIKLAMA = (                           # (desen, kisa aciklama); ilk eslesen kazanir
+    (re.compile(r"confirm your age|age.restricted", re.I), "yas siniri: YouTube oturumu gerekli (Ayarlar > Bilgi > YouTube'a giris yap)"),
+    (re.compile(r"confirm you", re.I), "YouTube bot kontrolu: YouTube oturumu gerekli (Ayarlar > Bilgi > YouTube'a giris yap)"),
+    (re.compile(r"members.only|join this channel", re.I), "yalniz kanal uyelerine acik video"),
+    (re.compile(r"No space left|Errno 28", re.I), "disk dolu"),
+    (re.compile(r"HTTP Error 403", re.I), "YouTube baglantiyi reddetti (HTTP 403)"),
+    (re.compile(r"HTTP Error 429", re.I), "cok fazla istek (HTTP 429): indirmeler arasi beklemeyi artirin"),
+    (re.compile(r"timed? ?out|getaddrinfo|Connection (?:reset|aborted|refused)|IncompleteRead|bytes read|Remote end closed", re.I),
+     "baglanti koptu"),
+)
+# Bunlarda yeniden denemek sonucu degistirmez
+_KALICI_HATA_RE = re.compile(
+    r"confirm you|private video|video is private|video unavailable|not available|no longer available|removed|terminated|deleted|"
+    r"members.only|join this channel|copyright|premieres|will begin|No space left|Errno 28|HTTP Error 429", re.I)
+
+
+def hata_nedeni(ham):
+    """yt-dlp hata metninden gunluge/olaya yazilacak KISA neden (bilinmeyen hata: ilk satirin sadelestirilmisi)."""
+    metin = re.sub(r"\x1b\[[0-9;]*m", "", str(ham or "")).strip()
+    if not metin:
+        return ""
+    for desen, aciklama in _HATA_ACIKLAMA:
+        if desen.search(metin):
+            return aciklama
+    metin = re.sub(r"^(?:ERROR:\s*)?(?:\[[^\]]+\]\s*)?(?:[A-Za-z0-9_-]{11}:\s*)?", "", metin.splitlines()[0])
+    return re.split(r"\. (?:See|Use|Please)\b|;  ?please report", metin)[0].strip()[:160]
+
+
 try:
     import yt_dlp as _yt_dlp
 
@@ -275,17 +312,43 @@ try:
             super().__init__(*args, **kwargs)
             self.add_progress_hook(_ilerleme_kancasi)      # TEK ilerleme kapisi (dinleyen yoksa hicbir sey yapmaz)
 
+        def save_cookies(self):
+            """cookies.txt'yi yt-dlp YAZMAZ: indirme surerken gelen taze cerezi (tarayici eklentisi / _cerez_yaz) eskisiyle ezmesin."""
+
+        def report_error(self, message, *args, **kwargs):
+            _HATA.ham = str(message)                       # 'ignoreerrors' acikken hata firlamaz: neden yalniz buradan ogrenilir
+            return super().report_error(message, *args, **kwargs)
+
         def extract_info(self, url, *args, **kwargs):
-            # Cerez yalniz YouTube bot kontrolu isterse devreye girer; bozuk cerez normal calismayi engellemez.
+            # Cerez yalniz YouTube oturum isterse (bot kontrolu / yas siniri) devreye girer; bozuk cerez normal calismayi engellemez.
+            # Oturum istegi iki yoldan gelir: istisna (ignoreerrors kapali) ya da None donus + report_error (indirme, ignoreerrors acik).
+            _HATA.ham = None
+            sonuc = istisna = None
             try:
-                return super().extract_info(url, *args, **kwargs)
+                sonuc = super().extract_info(url, *args, **kwargs)
+                if sonuc is not None:
+                    return sonuc
             except _yt_dlp.utils.DownloadError as e:
-                if self._with_cookies or not COOKIES_FILE.is_file() or "confirm you" not in str(e):
-                    raise
-                retry = _CappedYoutubeDL({**self.params, "cookiefile": str(COOKIES_FILE)})
-                retry._with_cookies = True
-                with retry:
-                    return retry.extract_info(url, *args, **kwargs)
+                istisna, _HATA.ham = e, str(e)
+            if not self._with_cookies and _GIRIS_GEREK_RE.search(_HATA.ham or ""):
+                for tazele in (False, True):               # once eldeki cerez; o da gecmezse uygulamanin kendi oturumundan tazele
+                    if tazele and not _cerez_tazele():
+                        break
+                    if not COOKIES_FILE.is_file():
+                        continue
+                    retry = _CappedYoutubeDL({**self.params, "cookiefile": str(COOKIES_FILE)})
+                    retry._with_cookies = True
+                    try:
+                        with retry:
+                            sonuc = retry.extract_info(url, *args, **kwargs)
+                        istisna = None
+                    except _yt_dlp.utils.DownloadError as e:
+                        sonuc, istisna, _HATA.ham = None, e, str(e)
+                    if sonuc is not None or not _GIRIS_GEREK_RE.search(_HATA.ham or ""):
+                        break
+            if istisna is not None:
+                raise istisna
+            return sonuc
 
         def process_video_result(self, info_dict, download=True):
             ayar = indirme_ayarlari()            # TEK okuma kapisi (uzun video esigi + en yuksek cozunurluk)
@@ -447,8 +510,46 @@ def yazilabilir_mi(conn, bekle_ms=250):
             pass
 
 
+YENIDEN_DENEME = 2                    # baglanti indirme ORTASINDA koparsa (HTTP 403 vb.): taze adresle, kaldigi yerden (.part) bu kadar daha
+YENIDEN_BEKLEME = (5, 15)             # sn
+
+
+def _bekle(sn):
+    """Indirme beklemesi.  Taramanin iptal yoklamasi varsa (bkz. sync_two_phase) Iptal'e basilinca HEMEN biter.  Doner: devam mi?"""
+    iptal = getattr(_IS_BAG, "iptal", None)
+    if iptal is None:
+        _time.sleep(sn)
+        return True
+    son = _time.monotonic() + sn
+    while not iptal():
+        kalan = son - _time.monotonic()
+        if kalan <= 0:
+            return True
+        _time.sleep(min(0.25, kalan))
+    return False
+
+
+def _indir_yeniden_dene(video_url, dest_dir, playlist_index):
+    """Cekirdegin indirmesi + gecici hatada yeniden deneme.  yt-dlp ayni (suresi gecen/reddedilen) adresi yineleyip vazgeciyordu; her
+    yeni deneme adresi TAZE alir ve .part dosyasindan surer.  Nedeni bilinmeyen ya da kalici hatada yeniden denenmez."""
+    for deneme in range(YENIDEN_DENEME + 1):
+        _HATA.ham = _HATA.neden = None
+        sonuc = _download_video_orig(video_url, dest_dir, playlist_index)
+        if sonuc:
+            return sonuc
+        ham = _HATA.ham
+        _HATA.neden = hata_nedeni(ham)
+        if deneme == YENIDEN_DENEME or not ham or _KALICI_HATA_RE.search(ham) or depo_dolu_mu(dest_dir):
+            return sonuc
+        if _DEPO["log"]:
+            _DEPO["log"](f"      [~] {_HATA.neden}; yeniden deneniyor ({deneme + 1}/{YENIDEN_DENEME})")
+        if not _bekle(_random.uniform(*YENIDEN_BEKLEME)):
+            return sonuc
+
+
 def download_video(video_url, dest_dir, playlist_index=None):
     global _last_download_end
+    _HATA.neden = None
     if _yakinda_mi(video_url):             # planli premiyer: YouTube indirtmez; hata sayilmaz, yayinlaninca kendiliginden iner
         _yakinda_atla()
         _ilerleme_bitti()
@@ -469,9 +570,10 @@ def download_video(video_url, dest_dir, playlist_index=None):
         with IS_KILIDI.ara_ver():         # bekleme + indirme suresince sirada bekleyen kisa isler (silme vb.) calisabilir
             if _last_download_end is not None:
                 wait = _random.uniform(*indirme_ayarlari()["bekleme"]) - (_time.monotonic() - _last_download_end)
-                if wait > 0:
-                    _time.sleep(wait)
-            sonuc = _download_video_orig(video_url, dest_dir, playlist_index)
+                if wait > 0 and not _bekle(wait):
+                    _iptal_atla()             # Iptal: siradaki indirme hic baslamaz, hata da sayilmaz
+                    return None
+            sonuc = _indir_yeniden_dene(video_url, dest_dir, playlist_index)
         if not sonuc and depo_dolu_mu(dest_dir):          # indirme yer bitince yarida kaldi
             _depo_doldu(dest_dir)
         return sonuc
@@ -481,6 +583,310 @@ def download_video(video_url, dest_dir, playlist_index=None):
 
 
 _cached.download_video = download_video
+
+
+# ---------------------------------------------------------------------------
+# KAPI: YOUTUBE OTURUMU.  Yas sinirli videolar ve bot kontrolu oturum cerezi ister; cerezsiz kalici bir yol yok (yt-dlp ekibi de boyle
+# diyor).  Gunluk tarayicinin cerezleri okunamaz (Edge/Chrome kendi sifrelemesiyle korur) ve kopyalansa da YouTube acik sekmelerde
+# cerezi surekli degistirdigi icin kisa surede gecersiz olur.  Bu yuzden uygulamanin KENDI AYRI tarayici profili vardir: kullanici bir
+# kez normal bir Edge/Chrome penceresinde girer (sifre uygulamaya girmez) ve pencereyi kapatir; oturum baska sekmede acilmadigi icin
+# cerez gecerli kalir.  Yine de eskirse ayni profilden gizlice tazelenir.  YALNIZ youtube.com cerezleri cookies.txt'ye yazilir.
+# Chrome'daki oturum ise ancak Video-Indirici eklentisiyle alinabilir: eklenti her yenilemede cookies.txt'yi kendisi gunceller.
+#   youtube_oturumu_al   KONTROLOR (gorunur: giris penceresi / gizli: tazeleme)
+#   _tarayici_baslat     tarayiciyi baslatan TEK yer       _cerez_yaz     cookies.txt'ye yazan TEK yer
+# ---------------------------------------------------------------------------
+import base64 as _b64
+import http.cookiejar as _cerezlik
+import json as _json_cdp
+import os as _os_oturum
+import socket as _soket
+import struct as _struct
+import subprocess as _surec
+
+OTURUM_PROFILI = UYGULAMA_DIZINI / "tarayici-profil"
+OTURUM_GIRIS_ADRESI = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
+_OTURUM_KILIDI = _thr_hata.Lock()              # ayni profil iki kez acilmasin (giris penceresi + gizli tazeleme)
+CEREZ_TAZELEME_ARALIGI = 30 * 60               # sn: gizli tazeleme en cok bu siklikta denenir
+_cerez_son_tazeleme = None
+
+
+class _TarayiciBaglantisi:
+    """Tarayicinin hata ayiklama kanali icin en kucuk WebSocket istemcisi (yalniz 127.0.0.1; metin cercevesi, istek/yanit)."""
+
+    def __init__(self, port, yol, zaman_asimi=10):
+        self._s = _soket.create_connection(("127.0.0.1", port), timeout=zaman_asimi)
+        self._tampon, self._no = b"", 0
+        anahtar = _b64.b64encode(_os_oturum.urandom(16)).decode()
+        self._s.sendall((f"GET {yol} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         f"Sec-WebSocket-Key: {anahtar}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self._tampon:
+            self._oku_parca()
+        bas, _, self._tampon = self._tampon.partition(b"\r\n\r\n")
+        if b" 101 " not in bas.split(b"\r\n")[0] + b" ":
+            raise OSError("tarayici baglantisi reddedildi")
+
+    def _oku_parca(self):
+        parca = self._s.recv(65536)
+        if not parca:
+            raise OSError("tarayici baglantisi kapandi")
+        self._tampon += parca
+
+    def _al(self, n):
+        while len(self._tampon) < n:
+            self._oku_parca()
+        veri, self._tampon = self._tampon[:n], self._tampon[n:]
+        return veri
+
+    def _mesaj_oku(self):
+        govde = b""
+        while True:
+            b0, b1 = self._al(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = _struct.unpack(">H", self._al(2))[0]
+            elif n == 127:
+                n = _struct.unpack(">Q", self._al(8))[0]
+            veri, tur = self._al(n), b0 & 0x0F
+            if tur == 8:
+                raise OSError("tarayici baglantisi kapandi")
+            if tur in (9, 10):                         # ping / pong
+                continue
+            govde += veri
+            if b0 & 0x80:
+                return govde.decode("utf-8", "replace")
+
+    def cagir(self, yontem, **parametre):
+        self._no += 1
+        veri = _json_cdp.dumps({"id": self._no, "method": yontem, "params": parametre}).encode()
+        maske = _os_oturum.urandom(4)
+        boy = bytes([0x80 | len(veri)]) if len(veri) < 126 else bytes([0x80 | 126]) + _struct.pack(">H", len(veri))
+        self._s.sendall(b"\x81" + boy + maske + bytes(b ^ maske[i % 4] for i, b in enumerate(veri)))
+        while True:
+            yanit = _json_cdp.loads(self._mesaj_oku())
+            if yanit.get("id") == self._no:
+                if "error" in yanit:
+                    raise OSError(str(yanit["error"].get("message")))
+                return yanit.get("result") or {}
+
+    def kapat(self):
+        try:
+            self._s.close()
+        except OSError:
+            pass
+
+
+def _tarayici_yolu():
+    for ad in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+        for kok in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            if _os_oturum.environ.get(kok) and (p := Path(_os_oturum.environ[kok]) / ad).is_file():
+                return p
+    return None
+
+
+def _tarayici_baslat(exe, adres, gizli):
+    """Tarayiciyi uygulamanin KENDI profiliyle baslatan TEK yer.  gizli: penceresiz + yerel baglanti (yalniz cerez okumak icin);
+    degilse kullanicinin giris yapacagi siradan pencere.  Doner: Popen."""
+    OTURUM_PROFILI.mkdir(exist_ok=True)
+    (OTURUM_PROFILI / "DevToolsActivePort").unlink(missing_ok=True)
+    return _surec.Popen([str(exe), f"--user-data-dir={OTURUM_PROFILI}", "--no-first-run", "--no-default-browser-check",
+                         "--disable-background-mode", *(["--headless=new", "--remote-debugging-port=0"] if gizli else ["--new-window"]), adres],
+                        stdin=_surec.DEVNULL, stdout=_surec.DEVNULL, stderr=_surec.DEVNULL)
+
+
+def _profil_acik():
+    """Uygulamanin tarayici profili su an bir pencerede/gizli tarayicida acik mi?  Tarayici acikken 'lockfile' tutar, kapaninca (cokse de)
+    Windows siler.  Surec tutamacina bakilmaz: yonetici yetkisiyle baslatilan tarayici kendini yeniden baslatip ilk sureci kapatir."""
+    return (OTURUM_PROFILI / "lockfile").exists()
+
+
+def _profil_bekle(acik, sn, should_cancel=None):
+    """Profil acilana (acik=True) / kapanana kadar bekler.  Doner: oldu mu?  (sn=None: suresiz)"""
+    son = None if sn is None else _time.monotonic() + sn
+    while _profil_acik() != acik:
+        if (should_cancel and should_cancel()) or (son is not None and _time.monotonic() > son):
+            return False
+        _time.sleep(0.3)
+    return True
+
+
+def _youtube_cerezleri(cerezler):
+    """YALNIZ youtube.com ve alt alanlari ('benimyoutube.com' degil)."""
+    return [c for c in cerezler if c.get("name") and ("." + (c.get("domain") or "").lstrip(".").lower()).endswith(".youtube.com")]
+
+
+def _oturum_acik_mi(cerezler):
+    adlar = {c["name"] for c in cerezler if c.get("value")}
+    return "LOGIN_INFO" in adlar and bool(adlar & {"SAPISID", "__Secure-3PAPISID"})
+
+
+def _cerez_yaz(cerezler):
+    """cookies.txt'ye (Netscape bicimi) yazan TEK yer: icerik yenisiyle DEGISTIRILIR, atomik."""
+    gecici = COOKIES_FILE.with_name(COOKIES_FILE.name + ".tmp")
+    kavanoz = _cerezlik.MozillaCookieJar(str(gecici))
+    for c in cerezler:
+        sure = int(c.get("expires") or 0)
+        alan = c["domain"]
+        kavanoz.set_cookie(_cerezlik.Cookie(0, c["name"], c.get("value") or "", None, False, alan, alan.startswith("."), alan.startswith("."),
+                                            c.get("path") or "/", True, bool(c.get("secure")), sure if sure > 0 else None, sure <= 0,
+                                            None, None, {}))
+    kavanoz.save(ignore_discard=True, ignore_expires=True)
+    gecici.replace(COOKIES_FILE)
+    return len(cerezler)
+
+
+def _profil_cerezleri(exe, adres, bekle_sn, should_cancel=None, zaman_asimi=30):
+    """Uygulamanin profilini GIZLI acip YouTube cerezlerini okur (sayfaya bekle_sn kadar sure tanir), tarayiciyi kapatir.
+    Okunamazsa OSError."""
+    if _profil_acik():
+        raise OSError("giriş penceresi hâlâ açık; kapatıp yeniden deneyin")
+    son = _time.monotonic() + zaman_asimi
+    kapi = OTURUM_PROFILI / "DevToolsActivePort"
+    _tarayici_baslat(exe, adres, gizli=True)
+    bag = None
+    try:
+        while bag is None:
+            if (should_cancel and should_cancel()) or _time.monotonic() > son:
+                raise OSError("tarayıcı yanıt vermedi")
+            try:
+                port, yol = kapi.read_text(encoding="ascii").split()[:2]
+                bag = _TarayiciBaglantisi(int(port), yol)
+            except (OSError, ValueError):                             # dosya henuz yazilmadi / kapi henuz dinlemiyor
+                _time.sleep(0.3)
+        hazir = _time.monotonic() + bekle_sn
+        while _time.monotonic() < hazir and not (should_cancel and should_cancel()):
+            _time.sleep(0.3)
+        return _youtube_cerezleri(bag.cagir("Storage.getCookies").get("cookies") or [])
+    finally:
+        if bag is not None:
+            try:
+                bag.cagir("Browser.close")
+            except (OSError, ValueError):
+                pass
+            bag.kapat()
+        _profil_bekle(False, 10)
+
+
+def youtube_oturumu_al(gorunur=True, should_cancel=None, log=print):
+    """KONTROLOR.  gorunur=True: giris penceresini acar, kullanici girip pencereyi KAPATINCA cerezleri kaydeder.
+    gorunur=False: daha once girilmis profilden gizlice tazeler.  Doner: (basari, mesaj)."""
+    exe = _tarayici_yolu()
+    if exe is None:
+        return False, "Edge ya da Chrome bulunamadı."
+    if not _OTURUM_KILIDI.acquire(blocking=False):
+        return False, "Giriş penceresi zaten açık."
+    try:
+        if gorunur:
+            _tarayici_baslat(exe, OTURUM_GIRIS_ADRESI, gizli=False)
+            if not _profil_bekle(True, 30, should_cancel):
+                return False, "Tarayıcı penceresi açılamadı."
+            if not _profil_bekle(False, None, should_cancel):         # kullanici girip pencereyi kapatana kadar
+                return False, "Vazgeçildi."
+        # giristen hemen sonra bos sayfa yeter (oturum YouTube'da yeniden acilmaz); tazelemede YouTube cerezi kendisi yeniler
+        cerezler = _profil_cerezleri(exe, "about:blank" if gorunur else "https://www.youtube.com/", 0 if gorunur else 8, should_cancel)
+        if not _oturum_acik_mi(cerezler):
+            return False, "Bu pencerede YouTube oturumu açılmamış."
+        log(f"[+] YouTube oturumu {'kaydedildi' if gorunur else 'tazelendi'} ({_cerez_yaz(cerezler)} cerez)")
+        return True, "YouTube oturumu kaydedildi."
+    except (OSError, ValueError) as e:
+        return False, f"Oturum okunamadı: {e}"
+    finally:
+        _OTURUM_KILIDI.release()
+
+
+def _cerez_tazele():
+    """Uygulamanin oturum profili varsa cerezi gizlice tazeler (en cok CEREZ_TAZELEME_ARALIGI'nda bir).  Doner: tazelendi mi?"""
+    global _cerez_son_tazeleme
+    if not OTURUM_PROFILI.is_dir():
+        return False
+    if _cerez_son_tazeleme is not None and _time.monotonic() - _cerez_son_tazeleme < CEREZ_TAZELEME_ARALIGI:
+        return False
+    _cerez_son_tazeleme = _time.monotonic()
+    return youtube_oturumu_al(gorunur=False, should_cancel=getattr(_IS_BAG, "iptal", None), log=_DEPO["log"] or (lambda m: None))[0]
+
+
+# ---------------------------------------------------------------------------
+# KAPI: VERITABANI YEDEGI.  Tarama basinda gunde bir, playlist silmeden once her seferinde yedek/ klasorune tam kopya.
+# Her turden en yeni YEDEK_SAYISI kopya tutulur; yalniz bu kapinin yazdigi 'videos-*.db' adlari silinir.
+# ---------------------------------------------------------------------------
+YEDEK_SAYISI = 10
+
+
+def veritabanini_yedekle(conn, neden="gunluk", log=print):
+    """Doner: yazilan yedek (Path) | None (bugun zaten var / kayit yok / yazilamadi).  Hata taramayi durdurmaz."""
+    klasor = Path(_cached.DB_PATH).parent / "yedek"
+    hedef = klasor / f"videos-{neden}-{_datetime.now():{'%Y%m%d' if neden == 'gunluk' else '%Y%m%d-%H%M%S'}}.db"
+    gecici = hedef.with_suffix(".tmp")
+    try:
+        if hedef.exists() or not conn.execute("SELECT 1 FROM videos LIMIT 1").fetchone():
+            return None
+        klasor.mkdir(exist_ok=True)
+        kopya = _sqlite3.connect(str(gecici))
+        try:
+            conn.backup(kopya)
+        finally:
+            kopya.close()
+        gecici.replace(hedef)
+        for eski in sorted(klasor.glob(f"videos-{neden}-*.db"))[:-YEDEK_SAYISI]:
+            eski.unlink()
+        return hedef
+    except (OSError, _sqlite3.Error) as e:
+        log(f"  [!] veritabani yedeklenemedi: {e}")
+        gecici.unlink(missing_ok=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# KAPI: TARAMA ENGELI.  Arsiv klasoru yerinde degilken (surucu cikarilmis, veritabani baska yere kopyalanmis) tarama yapilirsa cekirdek
+# kayitli dosyalari yok sayip yuzlerce videoyu YENIDEN indirir.  Tarama baslamadan once bakilir; kullanici acikca isterse (zorla) gecilir.
+# ---------------------------------------------------------------------------
+TARAMA_KAYIP_EN_AZ = 20
+TARAMA_KAYIP_ORAN = 0.5
+
+
+def tarama_engeli(conn):
+    """YALNIZ OKUR.  Engel yoksa None, varsa kullaniciya gosterilecek aciklama."""
+    yollar = [(r[0], r[1]) for r in conn.execute("SELECT video_id, file_path FROM videos WHERE file_path IS NOT NULL")]
+    for kok in depo_ayarlari()["ek_depolar"]:
+        if not kok.is_dir():
+            n = sum(1 for _, fp in yollar if _os_oturum.path.isabs(fp) and _icinde(fp, kok))
+            if n:
+                return f"Ek depo takılı değil: {kok}  ({n} video kaydı orada). Sürücüyü takıp yeniden tarayın."
+    kayip = [vid for vid, fp in yollar if not ((p := resolve_video_path(fp)) and p.exists())]
+    if len(kayip) >= TARAMA_KAYIP_EN_AZ and len(kayip) > TARAMA_KAYIP_ORAN * len(yollar):
+        diskte = _cached._build_disk_index()                       # yalniz yeri/adi degisen dosyalar kayip sayilmaz (yeniden baglanir)
+        n = sum(1 for vid in kayip if vid not in diskte)
+        if n >= TARAMA_KAYIP_EN_AZ and n > TARAMA_KAYIP_ORAN * len(yollar):
+            return (f"Kayıtlı {len(yollar)} dosyanın {n} tanesi arşiv klasöründe yok: {_cached.DOWNLOADS}\n"
+                    "Sürücü takılı olmayabilir ya da klasör taşınmış olabilir.")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# KAPI: PLAYLIST SILME.  Cekirdek (1) baska listenin de kullandigi dosyayi siler, (2) yan dosyalari birakir, (3) 'haric' ve 'onay bekleyen'
+# satirlarini birakirdi: SQLite bosalan numarayi yeniden verdigi icin sonra eklenen liste eskisinin haric listesini devralir, o videolar
+# sessizce hic inmezdi.  Silmeden once veritabani yedeklenir.
+# ---------------------------------------------------------------------------
+_delete_playlist_orig = _cached.delete_playlist
+
+
+def delete_playlist(conn, playlist_id, delete_files=False):
+    veritabanini_yedekle(conn, neden="silme-oncesi", log=lambda m: None)
+    silinecek = []
+    if delete_files:
+        def yollar(kosul):
+            return {_os_oturum.path.normcase(str(p)): p for p in (resolve_video_path(r[0]) for r in conn.execute(
+                f"SELECT file_path FROM videos WHERE file_path IS NOT NULL AND playlist_id{kosul}?", (playlist_id,)).fetchall()) if p}
+        baska = yollar("<>")
+        silinecek = [p for k, p in yollar("=").items() if k not in baska and p.exists()]
+    _delete_playlist_orig(conn, playlist_id, delete_files=False)
+    for tablo in ("playlist_haric", "silinme_bekleyen"):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tablo,)).fetchone():
+            conn.execute(f"DELETE FROM {tablo} WHERE playlist_id=?", (playlist_id,))
+    conn.commit()
+    _kardesleri_sil([str(p) for p in silinecek])                       # dosya + yan dosyalari
+
+
+_cached.delete_playlist = delete_playlist
 
 
 # ---------------------------------------------------------------------------
@@ -961,7 +1367,7 @@ def _bilinmeyen_plani(conn):
                 sonuc["video_bagsiz"] += 1
                 sonuc["dosyalar"].append((Path(yol), "video"))
             else:
-                kucuk = ad.lower()
+                kucuk = os.path.normcase(ad)            # govdelerle AYNI kucultme ('\u0130'.lower() iki karakter olur, normcase degistirmez)
                 if any(kucuk.startswith(g + ".") for g in govdeler):
                     continue                       # bagli bir videonun yan dosyasi
                 sonuc["dosyalar"].append((Path(yol), "yan"))
@@ -1217,12 +1623,12 @@ def youtube_durumlari(conn):
         return {}
 
 
-def liste_disi_youtube_durumunu_yenile(conn, log=print):
+def liste_disi_youtube_durumunu_yenile(conn, log=print, should_cancel=None):
     """removed_from_playlist videolarini yt-dlp ile yoklar (en cok YOUTUBE_KONTROL_ESIK, KONTROL_GUN gunde bir).
     Doner: yoklanan video sayisi.  Dogrulanamayanlar ('belirsiz') kaydedilmez, sonra tekrar denenir."""
     conn.execute("CREATE TABLE IF NOT EXISTS youtube_durum (video_id TEXT PRIMARY KEY, durum TEXT NOT NULL, kontrol TEXT NOT NULL)")
     simdi = now_iso()
-    n = 0
+    n = ust_uste = 0
     for (vid,) in conn.execute("SELECT DISTINCT video_id FROM videos WHERE status='removed_from_playlist'").fetchall():
         eski = conn.execute("SELECT kontrol FROM youtube_durum WHERE video_id=?", (vid,)).fetchone()
         if eski:
@@ -1232,11 +1638,16 @@ def liste_disi_youtube_durumunu_yenile(conn, log=print):
                 gun = YOUTUBE_KONTROL_GUN
             if gun < YOUTUBE_KONTROL_GUN:
                 continue
-        if n >= YOUTUBE_KONTROL_ESIK:
+        if n >= YOUTUBE_KONTROL_ESIK or (should_cancel and should_cancel()):
             break
         durum, _ = _video_durumu(vid)
         if durum == "belirsiz":
+            ust_uste += 1
+            if ust_uste >= YAYINDAN_KALKAN_ART_ARDA_BELIRSIZ:
+                log("  [i] liste disi YouTube yoklamasi durduruldu (ust uste dogrulanamadi: ag / bot kontrolu), sonraki taramada denenir")
+                break
             continue
+        ust_uste = 0
         _youtube_durum_yaz(conn, vid, "kalkmis" if durum == "kalkmis" else "yayinda", simdi)
         n += 1
         if durum == "kalkmis":
@@ -1331,7 +1742,7 @@ import shutil as _shutil_depo
 
 DEPO_VARSAYILAN_MIN_BOS_MB = 2048          # bir depoda bundan az yer kalirsa o depoya yeni indirme baslamaz
 _MIB = 1024 * 1024
-_DEPO = {"dolu": False, "atlanan": 0, "yonlendirilen": 0, "log": None, "yakinda": 0, "sessiz_log": 0, "sessiz_olay": 0}
+_DEPO = {"dolu": False, "atlanan": 0, "yonlendirilen": 0, "log": None, "yakinda": 0, "iptal": 0, "sessiz_log": 0, "sessiz_olay": 0}
 _YAKINDA = {}                       # playlist url -> henuz yayinlanmamis (live_status=is_upcoming) video idleri (o listenin SON okumasi)
 _YAKINDA_URL_RE = re.compile(r"[?&]v=([A-Za-z0-9_-]{11})")
 
@@ -1350,6 +1761,13 @@ def _yakinda_atla():
     log = _DEPO["log"]
     if log:
         log("      [~] henuz yayinlanmadi (planli premiyer), atlandi; yayinlaninca otomatik iner")
+
+
+def _iptal_atla():
+    """Iptal'e basildigi icin baslatilmayan indirme: hata / 'download_failed' olayi sayilmaz (sonraki taramada iner)."""
+    _DEPO["iptal"] += 1
+    _DEPO["sessiz_log"] += 1
+    _DEPO["sessiz_olay"] += 1
 
 
 def _depo_ham_ayar():
@@ -1657,6 +2075,9 @@ def _depo_logu(log):
                 return
             if _DEPO["dolu"]:
                 return
+            neden = getattr(_HATA, "neden", None)
+            if neden:
+                msg = f"{msg} - {neden}"
         log(msg)
     return f
 
@@ -1675,6 +2096,9 @@ class _DepoSusturma:
                     return None
                 if _DEPO["dolu"]:
                     return None
+                neden = getattr(_HATA, "neden", None)
+                if neden and len(a) >= 3 and a[2] == "info=None":      # cekirdegin anlamsiz ayrintisi yerine gercek neden (Gecmis sekmesi)
+                    a = (*a[:2], neden, *a[3:])
             return orig(conn, event_type, *a, **k)
 
         _cached.log_event = log_event
@@ -2230,7 +2654,7 @@ def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_pha
     # --- 2c) LISTE DISI videolar YouTube'da hala var mi? (yalniz bilgi; durum/dosya degismez) ---
     if not should_cancel():
         try:
-            summary["liste_disi_yoklanan"] = liste_disi_youtube_durumunu_yenile(conn, log=log)
+            summary["liste_disi_yoklanan"] = liste_disi_youtube_durumunu_yenile(conn, log=log, should_cancel=should_cancel)
         except Exception as e:
             log(f"  [!] liste disi YouTube yoklamasi hatasi: {e}")
 
@@ -2248,7 +2672,7 @@ def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_pha
     log(f"\n=== 3/3 INDIRME: {n_def} video, {len(pids)} playlist ===")
     _ILERLEME.update(toplam=n_def, biten=0)                    # genel ilerleme: biten / toplam (bkz. _ilerleme_bitti)
     _ilerleme_bildir()
-    _DEPO.update(dolu=False, atlanan=0, yonlendirilen=0, yakinda=0, sessiz_log=0, sessiz_olay=0, log=log)
+    _DEPO.update(dolu=False, atlanan=0, yonlendirilen=0, yakinda=0, iptal=0, sessiz_log=0, sessiz_olay=0, log=log)
     try:
         with _DepoSusturma():
             for pid in pids:
@@ -2264,7 +2688,7 @@ def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_pha
     summary["depo_dolu"] = _DEPO["atlanan"]                    # yer olmadigi icin atlanan/yarim kalan indirme sayisi
     summary["depo_yonlendirilen"] = _DEPO["yonlendirilen"]     # birincil dolu oldugu icin ek depoya giden indirme sayisi
     summary["yakinda"] = _DEPO["yakinda"]                      # henuz yayinlanmadigi icin atlanan planli premiyer sayisi
-    summary["errors"] = max(0, summary.get("errors", 0) - _DEPO["atlanan"] - _DEPO["yakinda"])   # ikisi de "indirme hatasi" sayilmaz
+    summary["errors"] = max(0, summary.get("errors", 0) - _DEPO["atlanan"] - _DEPO["yakinda"] - _DEPO["iptal"])   # ucu de "indirme hatasi" sayilmaz
     return summary
 
 # ---------------------------------------------------------------------------
@@ -2838,13 +3262,21 @@ def farkli_kopyalar(conn):
 _sync_two_phase_ham = sync_two_phase
 
 
-def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_phase=None):
-    """Tarama kontrolorunun TEK kapisi: yerel isler -> tarama -> indirme -> 4) dosya eslestirme."""
+def sync_two_phase(conn, playlist_id=None, log=print, should_cancel=None, on_phase=None, zorla=False):
+    """Tarama kontrolorunun TEK kapisi: engel denetimi -> yedek -> yerel isler -> tarama -> indirme -> 4) dosya eslestirme.
+    Arsiv yerinde degilse tarama BASLAMAZ, ozet['engel'] nedeni tasir (zorla=True: kullanici yine de istedi)."""
+    engel = None if zorla else tarama_engeli(conn)
+    if engel:
+        log(f"\n[!] TARAMA BASLATILMADI: {engel}")
+        return {"new": 0, "removed": 0, "unavailable": 0, "errors": 0, "playlists": 0,
+                "linked_existing": 0, "redownload_small": 0, "deferred": 0, "local": {}, "engel": engel}
+    veritabanini_yedekle(conn, log=log)
     _IS_BAG.conn = conn                    # download_video ara vermeden once BU baglantinin bekleyen yazmalarini kaydeder
+    _IS_BAG.iptal = should_cancel          # indirme beklemesi Iptal'e basilinca hemen biter (bkz. _bekle)
     try:
         summary = _sync_two_phase_ham(conn, playlist_id=playlist_id, log=log, should_cancel=should_cancel, on_phase=on_phase)
     finally:
-        _IS_BAG.conn = None
+        _IS_BAG.conn = _IS_BAG.iptal = None
     if should_cancel and should_cancel():
         return summary
     (on_phase or (lambda t: None))("Dosyalar eslestiriliyor...")
@@ -3046,8 +3478,8 @@ def ses_kutuphane_analizi(conn, log=print, should_cancel=None, include_inactive=
         if should_cancel():
             ozet["iptal"] = True
             break
-        onb = conn.execute("SELECT 1 FROM ses_eslesme WHERE kimlik_a=? AND kimlik_b=?", (a, b)).fetchone()
-        if onb:
+        onb = conn.execute("SELECT boyut_a, boyut_b FROM ses_eslesme WHERE kimlik_a=? AND kimlik_b=?", (a, b)).fetchone()
+        if onb and tuple(onb) == (boyutlar[a], boyutlar[b]):
             continue
         benzerlik, blok = _iz_benzerligi(izler[a][1], izler[b][1])
         _ses_cift_yaz(conn, a, b, boyutlar[a], boyutlar[b], benzerlik, blok)

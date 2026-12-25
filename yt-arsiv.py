@@ -68,12 +68,23 @@ def cmd_list(args, conn):
 
 
 def cmd_remove(args, conn):
+    if args.delete_files and not args.evet:
+        try:
+            cevap = input(f"Playlist [{args.id}] kayitlari VE diskteki dosyalari kalici silinecek. Onay icin 'evet' yazin: ")
+        except EOFError:
+            cevap = ""
+        if cevap.strip().lower() != "evet":
+            print("Vazgecildi, hicbir sey silinmedi.")
+            return
     delete_playlist(conn, args.id, delete_files=args.delete_files)
     print(f"Playlist [{args.id}] silindi.")
 
 
 def cmd_sync(args, conn):
-    summary = sync_two_phase(conn, playlist_id=args.playlist, log=print)
+    summary = sync_two_phase(conn, playlist_id=args.playlist, log=print, zorla=args.zorla)
+    if summary.get("engel"):
+        print("Yine de taramak (bulunamayanlari yeniden indirmek) icin:  python yt-arsiv.py sync --zorla")
+        return
     print(f"\n=== OZET ===")
     print(f"Taranan playlist      : {summary['playlists']}")
     print(f"Yeni indirilen        : {summary['new']}")
@@ -235,10 +246,12 @@ def main():
     p = sub.add_parser("remove", help="Playlist sil")
     p.add_argument("id", type=int)
     p.add_argument("--delete-files", action="store_true", help="Inen dosyalari da sil")
+    p.add_argument("--evet", action="store_true", help="Dosya silme onayini sorma")
     p.set_defaults(func=cmd_remove)
 
     p = sub.add_parser("sync", help="Tara + yenileri indir + kayiplari isaretle")
     p.add_argument("--playlist", type=int, help="Sadece bu playlist id'sini isle")
+    p.add_argument("--zorla", action="store_true", help="Arsiv dosyalari yerinde degilse bile tara (yeniden indirir)")
     p.set_defaults(func=cmd_sync)
 
     p = sub.add_parser("tara", help="Yerel klasor taramasi: varsayilan manuel ('_' klasorleri); --tum tum klasorler; --kuru yalniz bagsiz dosyalari listele")

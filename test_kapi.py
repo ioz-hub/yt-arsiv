@@ -6,6 +6,7 @@ Gercek DB/indirme klasorune DOKUNMAZ: kodu gecici klasore kopyalar, ag/indirme s
 import importlib
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -2351,7 +2352,11 @@ class StatikKapilar(unittest.TestCase):
         self.assertNotIn("askyesnocancel", src)
         self.assertEqual(src.count("WM_DELETE_WINDOW"), 1, "pencere kapatma tek yerden (on_close) sorulur")
         # arka plan iscileri is boyunca kilidi tutar; kuyruk yalniz kilit + yazilabilirlik yoklamasindan sonra calisir
-        self.assertEqual(src.count("threading.Thread(target="), src.count("threading.Thread(target=self._kilitli("))
+        # tek istisna _yan_is: arsive dokunmayan is (YouTube giris penceresi)
+        self.assertEqual(src.count("threading.Thread(target="), src.count("threading.Thread(target=self._kilitli(") + 1)
+        self.assertIn("threading.Thread(target=is_fn", govde("_yan_is"))
+        self.assertEqual(src.count("self._yan_is("), 1)
+        self.assertNotIn("conn", govde("on_youtube_giris"))
         self.assertGreaterEqual(src.count("threading.Thread(target=self._kilitli("), 6)
         k = govde("_kuyruk_isle")
         self.assertIn("core.IS_KILIDI.al(bekle=False)", k)
@@ -2468,7 +2473,7 @@ class StatikKapilar(unittest.TestCase):
         for b in (16, 20, 24, 32, 40, 48, 64, 256):
             self.assertIn(b, boyutlar, f"ikon\\yt-arsiv.ico'da {b}px yok: gorev cubugunda buyutulup basamakli gorunur")
         spec = (HERE / "YT-Arsiv.spec").read_text(encoding="utf-8")
-        self.assertEqual(spec.count("icon=IKON"), 4, "iki exe, iki mod: hepsi simgeli")
+        self.assertEqual(spec.count("icon=IKON"), 2, "tek exe, iki mod: ikisi de simgeli")
         self.assertIn('(IKON, "ikon")', spec, "pencere simgesi exe icine gomulur")
 
     def test_simge_pencereye_ekran_olcegine_uygun_boyutta_atanir(self):
@@ -2520,6 +2525,213 @@ class StatikKapilar(unittest.TestCase):
         self.assertIn("core.kopya_kaldir", govde)
         self.assertIsNone(re.search(r"\bpermanently_delete_video\s*\(|\bUPDATE videos\b", govde),
                           "Ayni Videolar silme kopya_kaldir kapisini atliyor")
+
+
+class SaglamlikKapisi(Kapilar):
+    """v1.2.0: indirme hatasinin nedeni, cerezle/yeniden deneme, iptal, tarama engeli, yedek, playlist silme."""
+
+    def _ham_indirme(self, sonuclar):
+        """_download_video_orig yerine: her cagrida siradaki (sonuc, yt-dlp hatasi)."""
+        core, cagri = self.core, []
+
+        def ham(url, dest, idx=None):
+            sonuc, hata = sonuclar[min(len(cagri), len(sonuclar) - 1)]
+            cagri.append(url)
+            if hata:
+                core._HATA.ham = hata
+            return sonuc
+        core._download_video_orig = ham
+        core.YENIDEN_BEKLEME = (0, 0)
+        core.DOWNLOAD_PAUSE_SECONDS = (0, 0)
+        return cagri
+
+    def _indir(self):
+        return self.core.download_video("https://www.youtube.com/watch?v=AAAAAAAAAA1", self.core.DOWNLOADS / "Klix", 1)
+
+    def test_hata_nedeni(self):
+        f = self.core.hata_nedeni
+        self.assertIn("yas siniri", f("ERROR: [youtube] 7YqP0oRBvFQ: Sign in to confirm your age. Use --cookies"))
+        self.assertIn("bot kontrolu", f("Sign in to confirm you\u2019re not a bot"))
+        self.assertIn("403", f("ERROR: unable to download video data: HTTP Error 403: Forbidden"))
+        self.assertEqual(f("\x1b[0;31mERROR:\x1b[0m [youtube] AAAAAAAAAA1: Tuhaf bir hata. Please report"), "Tuhaf bir hata")
+        self.assertEqual(f(None), "")
+
+    def test_gecici_hatada_yeniden_denenir_kalicida_denenmez(self):
+        gecici, kalici = "HTTP Error 403: Forbidden", "Sign in to confirm your age"
+        for sonuclar, adet, beklenen in (([(None, gecici), (Path("x.mp4"), None)], 2, Path("x.mp4")), ([(None, gecici)], 3, None),
+                                         ([(None, kalici)], 1, None), ([(None, None)], 1, None)):
+            cagri = self._ham_indirme(sonuclar)
+            self.assertEqual(self._indir(), beklenen)
+            self.assertEqual(len(cagri), adet, sonuclar)
+
+    def test_neden_gunluge_ve_olaya_yazilir(self):
+        core = self.core
+        self._ham_indirme([(None, "Sign in to confirm your age")])
+        self.entries = {"PL1": [("AAAAAAAAAA1", "Bir")], "PL2": []}
+        core._cached.download_video = core.download_video
+        gunluk = []
+        ozet = core.sync_two_phase(self.conn, log=gunluk.append)
+        self.assertEqual(ozet["errors"], 1)
+        self.assertTrue(any("HATA: indirilemedi - yas siniri" in s for s in gunluk), gunluk[-8:])
+        self.assertIn("yas siniri", self.conn.execute("SELECT details FROM events WHERE event_type='download_failed'").fetchone()[0])
+
+    def test_iptal_beklemeyi_keser_ve_hata_sayilmaz(self):
+        import time
+        core = self.core
+        cagri = self._ham_indirme([(Path("x.mp4"), None)])
+        core.CONFIG_FILE.write_text('{"indirme_bekleme_sn": [30, 30]}', encoding="utf-8")
+        core._last_download_end = time.monotonic()
+        core._IS_BAG.iptal = lambda: True
+        core._DEPO.update(iptal=0, sessiz_log=0, sessiz_olay=0)
+        t = time.monotonic()
+        try:
+            self.assertIsNone(self._indir())
+        finally:
+            core._IS_BAG.iptal = None
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertEqual((cagri, core._DEPO["iptal"], core._DEPO["sessiz_log"], core._DEPO["sessiz_olay"]), ([], 1, 1, 1))
+
+    def _sahte_ydl(self, davranis):
+        """yt_dlp.YoutubeDL.extract_info yerine: davranis(cerezli) -> bilgi | None (hata report_error ile bildirilir)."""
+        core, denemeler = self.core, []
+        taban = core._yt_dlp.YoutubeDL
+
+        def extract(ydl, url, *a, **k):
+            denemeler.append(ydl._with_cookies)
+            bilgi = davranis(ydl._with_cookies)
+            if bilgi is None:
+                ydl.report_error("Sign in to confirm your age")
+            return bilgi
+        eski = taban.extract_info, taban.report_error
+        taban.extract_info, taban.report_error = extract, lambda *a, **k: None
+        self.addCleanup(lambda: (setattr(taban, "extract_info", eski[0]), setattr(taban, "report_error", eski[1])))
+        return denemeler
+
+    def test_yas_sinirinda_ignoreerrors_acikken_de_cerez_denenir(self):
+        core = self.core
+        core._cerez_tazele = lambda: False
+        denemeler = self._sahte_ydl(lambda cerezli: {"id": "x"} if cerezli else None)
+        with core._CappedYoutubeDL({"quiet": True, "ignoreerrors": True}) as y:
+            self.assertIsNone(y.extract_info("u"))                       # cerez dosyasi yok
+            self.assertEqual(denemeler, [False])
+            core.COOKIES_FILE.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            self.assertEqual(y.extract_info("u"), {"id": "x"})
+        self.assertEqual(denemeler, [False, False, True])
+        self.assertEqual(core.COOKIES_FILE.read_text(encoding="utf-8"), "# Netscape HTTP Cookie File\n", "yt-dlp cerez dosyasini yazmaz")
+
+    def test_eskimis_cerez_bir_kez_tazelenip_yeniden_denenir(self):
+        core, tazeleme = self.core, []
+        core.COOKIES_FILE.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        core._cerez_tazele = lambda: tazeleme.append(1) or True
+        denemeler = self._sahte_ydl(lambda cerezli: {"id": "x"} if cerezli and tazeleme else None)
+        with core._CappedYoutubeDL({"quiet": True, "ignoreerrors": True}) as y:
+            self.assertEqual(y.extract_info("u"), {"id": "x"})
+        self.assertEqual((denemeler, tazeleme), ([False, True, True], [1]))
+
+    def test_oturum_yalniz_youtube_cerezi_yazar_ve_giris_yoksa_dokunmaz(self):
+        core = self.core
+        core._tarayici_yolu = lambda: Path("tarayici.exe")
+        core._tarayici_baslat = lambda *a, **k: None
+        core._profil_bekle = lambda *a, **k: True
+        ham = [{"name": "SID", "value": "1", "domain": ".google.com"}, {"name": "X", "value": "1", "domain": ".benimyoutube.com"},
+               {"name": "SAPISID", "value": "a", "domain": ".youtube.com", "secure": True, "expires": 1999999999}]
+        core._profil_cerezleri = lambda *a, **k: core._youtube_cerezleri(ham)
+        self.assertFalse(core.youtube_oturumu_al(log=lambda m: None)[0])
+        self.assertFalse(core.COOKIES_FILE.exists())
+        ham.append({"name": "LOGIN_INFO", "value": "b", "domain": ".youtube.com", "secure": True, "expires": -1})
+        self.assertTrue(core.youtube_oturumu_al(log=lambda m: None)[0])
+        metin = core.COOKIES_FILE.read_text(encoding="utf-8")
+        self.assertTrue("LOGIN_INFO" in metin and "google" not in metin and "benim" not in metin)
+        self.assertFalse(core._cerez_tazele(), "uygulama profili yoksa gizli tarayici acilmaz")
+
+    def test_tarama_engeli(self):
+        core = self.core
+        self.entries = {"PL1": [], "PL2": []}
+        for i in range(25):
+            self.satir(f"KAYIP{i:06d}", "Klix", file_path=f"Klix\\{i:03d} - Y [KAYIP{i:06d}].mp4")
+        ozet = core.sync_two_phase(self.conn, log=lambda m: None)
+        self.assertIn("25", ozet["engel"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM videos WHERE file_path IS NOT NULL").fetchone()[0], 25)
+        self.assertFalse((core._cached.DB_PATH.parent / "yedek").exists())
+        for i in range(25):                                              # dosyalar baska klasorde/adla duruyor: engel degil
+            self.dosya("Euro3", f"{i:03d} - Z [KAYIP{i:06d}].mp4", 2000)
+        self.assertIsNone(core.tarama_engeli(self.conn))
+
+    def test_gunluk_yedek_ve_sinir(self):
+        core = self.core
+        self.assertIsNone(core.veritabanini_yedekle(self.conn), "bos veritabani yedeklenmez")
+        self.satir("AAAAAAAAAA1", "Klix")
+        klasor = core._cached.DB_PATH.parent / "yedek"
+        klasor.mkdir()
+        (klasor / "kendi-kopyam.db").write_text("x")
+        for i in range(12):
+            (klasor / f"videos-gunluk-202001{i + 1:02d}.db").write_text("eski")
+        yol = core.veritabanini_yedekle(self.conn)
+        self.assertIsNone(core.veritabanini_yedekle(self.conn), "gunde bir")
+        self.assertEqual(len(list(klasor.glob("videos-gunluk-*.db"))), core.YEDEK_SAYISI)
+        self.assertTrue((klasor / "kendi-kopyam.db").exists())
+        k = sqlite3.connect(str(yol))
+        self.assertEqual(k.execute("SELECT video_id FROM videos").fetchall(), [("AAAAAAAAAA1",)])
+        k.close()
+
+    def test_playlist_silme_ortak_dosyayi_korur_yan_dosyayi_ve_haric_kaydini_siler(self):
+        core, D = self.core, self.core.DOWNLOADS
+        ortak = self.dosya("Klix", "001 - O [OOOOOOOOOO1].mp4", 2000)
+        yalniz = self.dosya("Klix", "002 - Y [YYYYYYYYYY1].mp4", 2000)
+        self.dosya("Klix", "002 - Y [YYYYYYYYYY1].info.json", 10)
+        for vid, liste, fp in (("OOOOOOOOOO1", "Klix", ortak), ("OOOOOOOOOO1", "Euro3", ortak), ("YYYYYYYYYY1", "Klix", yalniz)):
+            self.satir(vid, liste, file_path=fp)
+        pid = self.pid("Klix")
+        core.silinme_bekleyenler(self.conn)                              # tabloyu olusturur
+        self.conn.execute("INSERT INTO silinme_bekleyen (playlist_id, video_id, tespit) VALUES (?, 'YYYYYYYYYY1', '2026')", (pid,))
+        self.conn.commit()
+        core.delete_playlist(self.conn, pid, delete_files=True)
+        self.assertEqual([p.name for p in (D / "Klix").iterdir()], ["001 - O [OOOOOOOOOO1].mp4"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM silinme_bekleyen").fetchone()[0], 0)
+        self.assertEqual(len(list((core._cached.DB_PATH.parent / "yedek").glob("videos-silme-oncesi-*.db"))), 1)
+
+    def test_noktali_buyuk_i_yan_dosyasi_bagsiz_sayilmaz(self):
+        fp = self.dosya("Klix", "001 - \u0130zmir [IIIIIIIIII1].mp4")
+        self.dosya("Klix", "001 - \u0130zmir [IIIIIIIIII1].info.json", 10)
+        self.satir("IIIIIIIIII1", "Klix", file_path=fp)
+        self.assertEqual(self.core.bilinmeyenleri_tasi(self.conn, kuru=True)["dosyalar"], [])
+
+    def test_liste_disi_yoklama_ust_uste_belirsizde_ve_iptalde_durur(self):
+        for i in range(9):
+            self.satir(f"EEEEEEEEEE{i}", "Klix", status="removed_from_playlist")
+        cagri = []
+        self.core._video_durumu = lambda vid: cagri.append(vid) or ("belirsiz", "ag")
+        self.core.liste_disi_youtube_durumunu_yenile(self.conn, log=lambda m: None)
+        self.assertEqual(len(cagri), self.core.YAYINDAN_KALKAN_ART_ARDA_BELIRSIZ)
+        cagri.clear()
+        self.core.liste_disi_youtube_durumunu_yenile(self.conn, log=lambda m: None, should_cancel=lambda: True)
+        self.assertEqual(cagri, [])
+
+
+for _ad in [a for a in dir(Kapilar) if a.startswith("test_")]:          # yalniz kurulum devralinir, testler iki kez kosmaz
+    setattr(SaglamlikKapisi, _ad, None)
+
+
+class SaglamlikStatik(unittest.TestCase):
+    def test_ayni_adli_iki_yontem_yok(self):
+        """Ayni sinifta/modulde ikinci 'def X' birincisini SESSIZCE ezer (sutun siralama boyle bozulmustu)."""
+        import ast
+        for ad, izinli in (("YT-Arsiv-GUI.pyw", set()), ("yt-arsiv.py", set()), ("ytarsiv_core.py", {"sync_two_phase"})):
+            agac = ast.parse((HERE / ad).read_text(encoding="utf-8"))
+            for kap in [agac] + [n for n in ast.walk(agac) if isinstance(n, ast.ClassDef)]:
+                adlar = [n.name for n in kap.body if isinstance(n, ast.FunctionDef)]
+                self.assertEqual({a for a in adlar if adlar.count(a) > 1} - izinli, set(), f"{ad}: {getattr(kap, 'name', 'modul')}")
+
+    def test_yeni_kapilar_tek(self):
+        core = (HERE / "ytarsiv_core.py").read_text(encoding="utf-8")
+        for kalip, n in (("_surec.Popen(", 1), ("MozillaCookieJar(", 1), ("replace(COOKIES_FILE)", 1), (".backup(", 1),
+                         ("_delete_playlist_orig(", 1), ("_download_video_orig(", 1), ("_time.sleep(sn)", 1)):
+            self.assertEqual(core.count(kalip), n, kalip)
+        gui = (HERE / "YT-Arsiv-GUI.pyw").read_text(encoding="utf-8")
+        for yasak in ("cookies.txt", "tarayici-profil", "DevTools", "LOGIN_INFO", ".backup("):
+            self.assertNotIn(yasak, gui, yasak)
+        self.assertNotIn("yt-arsiv-cli", (HERE / "YT-Arsiv.spec").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 Gereken: Python 3.14 + `pip install pyinstaller yt-dlp`.
 Cikti : build/YT-Arsiv/ (calisan klasor) ve build/YT-Arsiv-win64.zip (yayin dosyasi).
 
-Varsayilan TEK DOSYA exe'dir (YT-Arsiv.exe + yt-arsiv-cli.exe, her biri her seyi icinde tasir).  --onedir klasor modudur:
+Varsayilan TEK DOSYA exe'dir (YT-Arsiv.exe, her seyi icinde tasir).  --onedir klasor modudur:
 daha hizli acilir ama ~900 dosya cikar.
 Cekirdek (ytarsiv_core_cached.pyc) ve araclar/ exe'nin YANINA konur: veritabani (videos.db), config.json, downloads/ ve cookies.txt
 de orada olusur; bu yuzden klasor yazilabilir bir yere (Program Files disinda) acilmalidir.
@@ -46,9 +46,8 @@ def main():
          "--distpath", str(BUILD), "--workpath", str(BUILD / "work")],
         cwd=KOK, check=True, env=ortam)
     CIKTI.mkdir(parents=True, exist_ok=True)
-    if not onedir:                                   # tek dosya exe'ler build/ altina cikar: paket klasorune al
-        for ad in ("YT-Arsiv.exe", "yt-arsiv-cli.exe"):
-            shutil.move(str(BUILD / ad), str(CIKTI / ad))
+    if not onedir:                                   # tek dosya exe build/ altina cikar: paket klasorune al
+        shutil.move(str(BUILD / "YT-Arsiv.exe"), str(CIKTI / "YT-Arsiv.exe"))
     for kaynak, hedef in YANINA:
         h = CIKTI / hedef
         h.parent.mkdir(parents=True, exist_ok=True)

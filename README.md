@@ -23,7 +23,7 @@ tespit edip ayrı izler, böylece arşivinizde hiçbir şey sessizce kaybolmaz.
 
 [Releases](../../releases) sayfasından `YT-Arsiv-win64.zip` dosyasını indirin, yazılabilir bir klasöre çıkarın
 (Program Files dışında) ve `YT-Arsiv.exe`'yi çalıştırın. Python, yt-dlp, ffmpeg ya da fpcalc kurmanız gerekmez;
-hepsi pakette gelir. Komut satırı sürümü: `yt-arsiv-cli.exe`.
+hepsi pakette gelir.
 
 - Veritabanı (`videos.db`), `downloads\` klasörü ve isteğe bağlı `cookies.txt` exe'nin yanında durur.
 - Exe imzasızdır; Windows SmartScreen uyarırsa "Ek bilgi → Yine de çalıştır" deyin. Bazı antivirüsler
@@ -102,8 +102,22 @@ Arayüzde **Ayarlar > Depolama** (komut satırında `depo`) birincil depoyu (`do
 - Sınırlar: sabit bağ (yer kazandıran birleştirme) yalnız aynı sürücüde çalışır; ek depodaki dosyaların
   numarası indirildiği andaki sıraya göre kalır (sonradan yeniden numaralanmaz).
 
-Bot kontrolüne takılırsanız tarayıcınızdan dışa aktardığınız `cookies.txt` dosyasını uygulama
-klasörüne koyun (depoya girmez).
+## Yaş sınırlı videolar ve bot kontrolü
+
+YouTube bunlar için oturum ister; çerezsiz kalıcı bir yol yoktur. Program çerezi yalnız YouTube oturum istediğinde kullanır.
+
+- **`Ayarlar > Bilgi > YouTube'a giriş yap`**: ayrı bir Edge/Chrome penceresi açılır; giriş yapıp pencereyi kapatın. Bir kez
+  yeterlidir, çerez eskirse program aynı profilden (`tarayici-profil\`) kendisi tazeler. Şifreniz programa girmez.
+- Ya da kendi `cookies.txt` dosyanızı uygulama klasörüne koyun.
+- `cookies.txt` ve `tarayici-profil\` hesabınızın oturumunu içerir: kimseyle paylaşmayın. Oturumu kaldırmak için ikisini silin.
+- YouTube, indirme yapan hesabı geçici ya da kalıcı kısıtlayabilir; yedek bir hesap kullanmanız önerilir.
+
+## Korumalar
+
+- **Yedek:** her gün ilk taramada ve her playlist silmeden önce veritabanı `yedek\` klasörüne kopyalanır (son 10 kopya).
+- **Arşiv yerinde değilse** (sürücü çıkarılmış, dosyaların çoğu bulunamıyor) tarama başlamaz; her şeyi yeniden indirmek yerine sorar.
+- Bağlantı indirme ortasında koparsa taze adresle, kaldığı yerden en çok 2 kez daha denenir. Hatanın nedeni günlüğe ve `Geçmiş`
+  sekmesine yazılır.
 
 ## Testler
 
@@ -116,4 +130,4 @@ python -m unittest test_kapi
 - `ytarsiv_core.py` çekirdeğin üstüne oturan ince bir kabuktur; çekirdek mantığın bir bölümü
   derlenmiş `ytarsiv_core_cached.pyc` içindedir (kaynağı yoktur).
 - Tüm yazma/silme işlemleri tek kapılardan geçer; kapıyı atlayan kodu `test_kapi.py` yakalar.
-- Silme işlemleri kalıcıdır (dosyalar diskten silinir). Önemli arşivde önce `videos.db` yedeği alın.
+- Silme işlemleri kalıcıdır (dosyalar diskten silinir). Veritabanı yedeklenir ama silinen video dosyaları geri gelmez.

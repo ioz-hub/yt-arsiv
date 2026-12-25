@@ -350,7 +350,7 @@ class App:
                 for c in w["columns"]:
                     w.column(c, width=self._px(int(w.column(c, "width"))), minwidth=self._px(30))
                     if duz:
-                        w.heading(c, command=lambda t=w, s=c: self._sirala(t, s))
+                        w.heading(c, command=lambda t=w, s=c: self._sutuna_gore_sirala(t, s))
                 if not duz:
                     w.column("#0", width=self._px(int(w.column("#0", "width"))))
                 else:
@@ -383,7 +383,7 @@ class App:
         except tk.TclError:
             pass                                   # tablo bu arada kapanmis olabilir (pencere kapandi)
 
-    def _sirala(self, tv, sutun):
+    def _sutuna_gore_sirala(self, tv, sutun):
         """Sutun basligina tiklaninca satirlari o sutuna gore siralar (tekrar tiklama: tersine).  Sayilar sayi olarak."""
         ters = self._siralama.get((tv, sutun), False)
 
@@ -419,6 +419,10 @@ class App:
             with core.IS_KILIDI.tut():
                 is_fn()
         return sarili
+
+    def _yan_is(self, is_fn):
+        """Arsive/veritabanina DOKUNMAYAN uzun is (YouTube giris penceresi): kilit almaz, surmekte olan indirmeyi bekletmez/beklemez."""
+        threading.Thread(target=is_fn, daemon=True).start()
 
     def _sirala(self, ad: str, is_fn):
         """KAPI: arsivi degistiren KISA isler (video silme, silinme onayi, liste ekleme).  Arka planda is yoksa HEMEN calisir;
@@ -2292,13 +2296,14 @@ class App:
 
     # ---------------- Sync worker ----------------
 
-    def _start_sync(self, playlist_id: int | None):
+    def _start_sync(self, playlist_id: int | None, zorla: bool = False):
         if self.worker and self.worker.is_alive():
             messagebox.showinfo("YT-Arsiv", "Tarama zaten devam ediyor.")
             return
 
         self._is_basladi("Taranıyor...")
         self._son_ozet = None
+        self._son_tarama = playlist_id
         core.ilerleme_dinle(self._ilerleme_bildirimi)             # indirme baslayinca cubuk yuzdeli olur
 
         def worker():
@@ -2311,7 +2316,11 @@ class App:
                     log=self._enqueue_log,
                     should_cancel=self.cancel_flag.is_set,
                     on_phase=lambda t: self.root.after(0, lambda: None if self._indirme else self.status_var.set(t)),
+                    zorla=zorla,
                 )
+                self._son_ozet = summary
+                if summary.get("engel"):
+                    return
                 self._enqueue_log(
                     f"\n=== ÖZET ===\n"
                     f"Yerel bağlanan          : {((summary.get('local') or {}).get('baglama') or {}).get('relinked', 0)}\n"
@@ -2327,7 +2336,6 @@ class App:
                     f"Depo dolu (atlanan)     : {summary.get('depo_dolu', 0)}\n"
                     f"Hata                    : {summary['errors']}\n"
                 )
-                self._son_ozet = summary
             except Exception as e:
                 self._enqueue_log(f"\n[!] Beklenmeyen hata: {e}\n{traceback.format_exc()}")
                 self._son_ozet = {"beklenmeyen_hata": str(e)}
@@ -2343,6 +2351,8 @@ class App:
         ozet = getattr(self, "_son_ozet", None) or {}
         if ozet.get("beklenmeyen_hata"):
             durum = "Tarama HATA ile durdu - ayrıntı günlükte."
+        elif ozet.get("engel"):
+            durum = "Tarama başlatılmadı: arşiv dosyaları yerinde değil."
         elif self.cancel_flag.is_set():
             durum = "Tarama iptal edildi."
         else:
@@ -2356,6 +2366,13 @@ class App:
             durum = "Tarama bitti: " + ", ".join(parcalar) + "."
         self._is_bitti(durum)
         self._refresh_all()
+        if ozet.get("engel"):
+            self._son_ozet = None
+            if messagebox.askyesno(
+                    "Arşiv yerinde değil", f"{ozet['engel']}\n\nŞimdi taranırsa bulunamayan videolar YENİDEN İNDİRİLİR.\n\n"
+                    "Yine de taransın mı?", icon="warning", default="no"):
+                self._start_sync(self._son_tarama, zorla=True)
+            return
         self.root.after(300, lambda: self._silinme_sor(otomatik=True))
         ozet, self._son_ozet = getattr(self, "_son_ozet", None), None
         if ozet and ozet.get("depo_dolu"):
@@ -2560,15 +2577,27 @@ class App:
             ttk.Label(ic, text=str(deger), wraplength=self._px(640), justify="left").grid(row=i, column=1, sticky="w", padx=self._px(14), pady=2)
         ttk.Label(ic, justify="left", wraplength=self._px(900), style="Soluk.TLabel",
                   text="YouTube sık değişir; indirmeler birden çalışmaz olursa yt-dlp eskimiş olabilir: proje sayfasından yeni sürümü "
-                       "indirin. Çerez dosyası yalnızca YouTube \"bot musun\" kontrolü istediğinde kullanılır; hesabınızın oturum "
-                       "bilgisini içerir, kimseyle paylaşmayın."
+                       "indirin. Çerez dosyası yalnızca YouTube oturum istediğinde (yaş sınırlı video, \"bot musun\" kontrolü) "
+                       "kullanılır; hesabınızın oturum bilgisini içerir, kimseyle paylaşmayın.\n"
+                       "\"YouTube'a giriş yap\": ayrı bir tarayıcı penceresi açılır; giriş yapıp pencereyi KAPATIN. Bir kez yeterlidir, "
+                       "çerez eskirse program kendisi tazeler. Chrome'da Video İndirici eklentisi varsa gerek yoktur: çerezi o günceller. YouTube, indirme yapan hesabı kısıtlayabilir: yedek bir hesap önerilir."
                   ).grid(row=len(satirlar), column=0, columnspan=2, sticky="w", pady=(self._px(16), 8))
         bar = ttk.Frame(ic)
         bar.grid(row=len(satirlar) + 1, column=0, columnspan=2, sticky="w")
+        ttk.Button(bar, text="YouTube'a giriş yap...", command=self.on_youtube_giris).pack(side="left", padx=2)
         ttk.Button(bar, text="Uygulama klasörünü aç", command=lambda: self._open_in_explorer(Path(b["uygulama"]))).pack(side="left", padx=2)
         ttk.Button(bar, text="Arşiv klasörünü aç", command=self.on_open_root).pack(side="left", padx=2)
         ttk.Button(bar, text="Günlük klasörünü aç", command=self.on_open_log_folder).pack(side="left", padx=2)
         ttk.Button(bar, text="Proje sayfası", command=lambda: webbrowser.open(PROJE_SAYFASI)).pack(side="left", padx=2)
+
+    def on_youtube_giris(self):
+        """Uygulamanin kendi tarayici profilinde YouTube girisi (core.youtube_oturumu_al).  Indirme surerken de yapilabilir."""
+        def calis():
+            ok, mesaj = core.youtube_oturumu_al(log=self._enqueue_log)
+            self._enqueue_log(f"[{'+' if ok else '!'}] YouTube girişi: {mesaj}")
+            self.root.after(0, lambda: (messagebox.showinfo if ok else messagebox.showwarning)("YouTube girişi", mesaj))
+        self.log("YouTube giriş penceresi açılıyor: giriş yapın, sonra pencereyi kapatın.")
+        self._yan_is(calis)
 
     def _depolama_paneli(self, win):
         """Birincil + ek depolar: bos yer, kayit sayisi; ek depo ekle/kaldir; minimum bos yer.  Tum isler core.depo_* kapilarindan."""
@@ -2684,9 +2713,13 @@ class App:
         """Gunluk DOSYASINA yazan TEK kapi: logs\\gui-YYYYAAGG.log (pencere kapaninca gunluk kaybolmasin).
         Dosya yazilamazsa (salt okunur klasor vb.) sessizce vazgecer: gunluk ekranda kalir, uygulama etkilenmez."""
         try:
+            ad = time.strftime("gui-%Y%m%d.log")
+            if self._gunluk_dosyasi is not None and Path(self._gunluk_dosyasi.name).name != ad:
+                self._gunluk_dosyasi.close()               # gece yarisi gecildi: yeni gunun dosyasi
+                self._gunluk_dosyasi = None
             if self._gunluk_dosyasi is None:
                 GUNLUK_KLASORU.mkdir(exist_ok=True)
-                self._gunluk_dosyasi = open(GUNLUK_KLASORU / time.strftime("gui-%Y%m%d.log"), "a", encoding="utf-8")
+                self._gunluk_dosyasi = open(GUNLUK_KLASORU / ad, "a", encoding="utf-8")
             damga = time.strftime("%H:%M:%S ")
             self._gunluk_dosyasi.write("".join(damga + s + "\n" for m in satirlar for s in m.split("\n")))
             self._gunluk_dosyasi.flush()
@@ -2716,9 +2749,31 @@ class App:
         self.root.after(150, self._poll_log_queue)
 
 
+def _tek_kopya(klasor):
+    """Ayni klasorden (ayni veritabani) ikinci uygulama acilmasin.  Doner: tutulacak tutamac | None (zaten acik)."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    import hashlib
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    ad = "YT-Arsiv-" + hashlib.sha1(os.path.normcase(str(klasor)).encode("utf-8")).hexdigest()
+    tutamac = k32.CreateMutexW(None, False, ctypes.c_wchar_p(ad))
+    if tutamac and ctypes.get_last_error() == 183:       # ERROR_ALREADY_EXISTS
+        k32.CloseHandle(tutamac)
+        return None
+    return tutamac or True
+
+
 def main():
     root = tk.Tk()
     root.withdraw()                                  # hazirlik bitene kadar yarim cizilmis pencere gorunmesin
+    kopya = _tek_kopya(SCRIPT_DIR)                   # surec bitene kadar tutulur
+    if kopya is None:
+        messagebox.showinfo("YT-Arsiv", "YT-Arsiv zaten açık (görev çubuğuna bakın).")
+        root.destroy()
+        return
     try:
         app = App(root)
     except Exception as e:                           # konsolsuz exe'de sessizce kapanmasin: nedenini goster

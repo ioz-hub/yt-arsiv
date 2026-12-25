@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller tanimi: iki exe (GUI + komut satiri).  Derlemek icin:  python derle.py
-#   varsayilan : TEK DOSYA exe'ler (her biri kendi icine gomulu; acilista gecici klasore acilir)
+# PyInstaller tanimi: YT-Arsiv.exe (arayuz).  Derlemek icin:  python derle.py
+#   varsayilan : TEK DOSYA exe (her sey icine gomulu; acilista gecici klasore acilir)
 #   --onedir   : klasor modu (YTARSIV_ONEDIR=1): daha hizli acilir ama yuzlerce dosya cikar
 import os
 
@@ -23,15 +23,10 @@ GIZLI = yt_hidden + [
 
 gui = Analysis(["YT-Arsiv-GUI.pyw"], pathex=["."], binaries=[], datas=gui_datas,
                hiddenimports=GIZLI, noarchive=False)
-cli = Analysis(["yt-arsiv.py"], pathex=["."], binaries=[], datas=yt_datas,
-               hiddenimports=GIZLI, noarchive=False)
 
 if ONEDIR:
     gui_exe = EXE(PYZ(gui.pure), gui.scripts, [], exclude_binaries=True, name="YT-Arsiv", console=False, upx=False, icon=IKON)
-    cli_exe = EXE(PYZ(cli.pure), cli.scripts, [], exclude_binaries=True, name="yt-arsiv-cli", console=True, upx=False, icon=IKON)
     COLLECT(gui_exe, gui.binaries, gui.datas,
-            cli_exe, cli.binaries, cli.datas,
             name="YT-Arsiv", upx=False)
 else:
     EXE(PYZ(gui.pure), gui.scripts, gui.binaries, gui.datas, [], name="YT-Arsiv", console=False, upx=False, icon=IKON)
-    EXE(PYZ(cli.pure), cli.scripts, cli.binaries, cli.datas, [], name="yt-arsiv-cli", console=True, upx=False, icon=IKON)

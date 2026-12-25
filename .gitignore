@@ -3,7 +3,10 @@ videos.db
 videos.db-*
 videos.db.*
 *.bak
-cookies.txt
+cookies.txt*
+tarayici-profil/
+yedek/
+yedek-*/
 downloads/
 logs/
 config.json
